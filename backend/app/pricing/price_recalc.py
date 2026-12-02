@@ -51,14 +51,7 @@ from sqlmodel import Session, func, select
 
 from app import runtime
 from app.clock import utcnow
-from app.db.models import (
-    AuditLog,
-    MarketPriceSnapshot,
-    PriceMonitorRun,
-    PriceReviewEvent,
-    PriceReviewItem,
-    SemaforoDescarte,
-)
+from app.db.models import AuditLog, MarketPriceSnapshot, PriceMonitorRun, PriceReviewEvent, PriceReviewItem
 from app.db.session import engine
 from app.pricing import daily_budget, price_monitor, semaforo, store_match
 from app.pricing import price_review as pr
@@ -623,8 +616,6 @@ async def _reactivate(ctx: _Ctx, attempt: _Attempt) -> None:
     Vendure."""
     from app.pricing import price_review_actions as actions   # lazy: actions importa price_review y el cliente
 
-    if await asyncio.to_thread(_discarded_item, attempt.item_id):
-        return                                   # descartado: `act` lo frenaría igual; así no gasta el cupo del día
     if attempt.hold is None and await asyncio.to_thread(
             daily_budget.reserve, REACTIVATIONS_KEY, ctx.max_reactivations, None, None, ctx.day) is None:
         await asyncio.to_thread(_warn_cap, attempt.item_id)
@@ -638,12 +629,6 @@ async def _reactivate(ctx: _Ctx, attempt: _Attempt) -> None:
         log.info("recálculo: la ficha #%s no se reactivó sola (%s)", attempt.item_id, exc.code)
     else:
         await asyncio.to_thread(_mark_enabled, attempt.item_id)
-
-
-def _discarded_item(item_id: int) -> bool:
-    with Session(engine) as s:
-        item = s.get(PriceReviewItem, item_id)
-        return item is not None and s.get(SemaforoDescarte, item.product_id) is not None
 
 
 def _warn_cap(item_id: int) -> None:

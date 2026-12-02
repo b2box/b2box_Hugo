@@ -512,17 +512,6 @@ class MlWebClaim(SQLModel, table=True):
     expires_at: datetime = Field(index=True)
 
 
-class SemaforoDescarte(SQLModel, table=True):
-    """Producto que una persona sacó del semáforo con «Descartar» (ver pricing/descartes.py): no se mide, no se busca en
-    ML, no se rescata y Hugo nunca lo activa solo. «Volver a medir» borra la fila. Una fila por producto."""
-    __tablename__ = "semaforo_descarte"
-
-    product_id: str = Field(primary_key=True, max_length=64)
-    discarded_by: str | None = Field(default=None, max_length=120)
-    discarded_at: datetime = Field(default_factory=utcnow)
-    reason: str | None = Field(default=None, max_length=200)
-
-
 class MlLensResult(SQLModel, table=True):
     """Lo que dejó Google Lens para un producto sin IDÉNTICO (ver pricing/ml_lens.py): la consulta
     sacada del título que usa el vendedor en ML, que después busca Apify como una más. Una fila por

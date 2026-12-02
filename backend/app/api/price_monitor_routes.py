@@ -3,7 +3,7 @@
 POST /api/price-monitor/run                    → dispara una corrida a mano
 GET  /api/price-monitor/runs                   → últimas corridas
 GET  /api/price-monitor/snapshots              → tabla paginada (run_id, color, q, enabled,
-                                                  match, origin, source, igual_in, discarded)
+                                                  match, origin, source, igual_in)
 GET  /api/price-monitor/products/{id}/history  → tendencia de un producto
 GET  /api/price-monitor/summary                → tarjeta de Salud
 POST /api/price-monitor/snapshots/{id}/not-same → "No es el mismo" / "No tiene nada que ver": saca
@@ -13,10 +13,6 @@ POST /api/price-monitor/snapshots/{id}/same     → "Es el mismo": promueve un s
                                                   a idéntico (recalcula el color real)
 DELETE /api/price-monitor/products/{id}/not-same/{ml_id} → vuelve a considerarla (también
                                                   /products/{id}/feedback/{ml_id}: sirve para las dos marcas)
-POST /api/price-monitor/products/{id}/discard   → «Descartar» (motivo opcional): fuera del semáforo, de la cola de ML
-                                                  y de toda activación automática (DELETE = «Volver a medir»)
-POST /api/price-monitor/products/{id}/reverify  → (admin) «Reverificar»: UNA búsqueda de ML con Apify ya y el color
-                                                  de ese producto recalculado (GET /reverify = cómo va)
 POST /api/price-monitor/gate/apply-now          → (admin) el portón ya, con la última corrida: activa los verdes
                                                   firmes y apaga los rojos firmes publicados (sin esperar la racha)
 GET  /api/price-monitor/measures                → revisión de medidas (producto / caja / master) con IA
@@ -41,9 +37,9 @@ from sqlmodel import Session, func, select
 
 from app import auth, runtime
 from app.clock import utcnow
-from app.db.models import MarketPriceSnapshot, PriceMonitorRun, SemaforoDescarte
+from app.db.models import MarketPriceSnapshot, PriceMonitorRun
 from app.db.session import get_session
-from app.pricing import descartes, market_match, match_feedback, price_monitor, price_review, reverify, store_match
+from app.pricing import market_match, match_feedback, price_monitor, price_review, store_match
 from app.pricing.market_ml import ml_budget_status
 from app.pricing.market_ml_web import clean_line
 from app.pricing.semaforo import COLORS, NO_MEDIBLE, SIN_DATO
@@ -231,13 +227,9 @@ def _color_condition(color: str) -> list[Any]:
 
 
 def _scope_conditions(enabled: str, match: str | None, origin: str | None,
-                      estimated: str | None = None, review: str | None = None, discarded: bool = False) -> list[Any]:
-    """Condiciones SQL de enabled / match / origin / estimated / review / descartados (sin `discarded`, los descartados
-    APAGADOS no se ven ni cuentan en ningún chip; con `discarded`, solo ellos). Un descartado publicado se ve como
-    cualquier otro (con su marca): el semáforo lo sigue midiendo."""
-    hidden = and_(MarketPriceSnapshot.product_id.in_(descartes.subquery()),  # type: ignore[union-attr]
-                  MarketPriceSnapshot.product_enabled.is_(False))  # type: ignore[union-attr]
-    conds: list[Any] = [hidden if discarded else not_(hidden)]
+                      estimated: str | None = None, review: str | None = None) -> list[Any]:
+    """Condiciones SQL de enabled / match / origin / estimated / review."""
+    conds: list[Any] = []
     # La marca que se ve: la del recálculo de día si lo hubo (la de la noche queda para la racha).
     flag = case((MarketPriceSnapshot.recalc_at.is_not(None), MarketPriceSnapshot.recalc_flag),  # type: ignore[union-attr]
                 else_=MarketPriceSnapshot.review_flag)
@@ -293,7 +285,6 @@ async def list_snapshots(
     review: str | None = Query(None, max_length=40),
     source: str | None = Query(None, max_length=16),
     igual_in: str | None = Query(None, max_length=160),
-    discarded: bool = Query(False),
     page: int = Query(0, ge=0, le=PAGE_MAX),
     page_size: int = Query(PAGE_SIZE_DEFAULT, ge=1, le=PAGE_SIZE_MAX),
     session: Session = Depends(get_session),
@@ -337,7 +328,6 @@ async def list_snapshots(
     if run_id is None:
         return {"run_id": None, "items": [], "total": 0, "page": page, "page_size": page_size,
                 "has_more": False, "colors": {}, "estimated_colors": {}, "states": {}, "para_confirmar": 0,
-                "descartados": 0,
                 "sources": store_match.sources_meta(session)}
 
     base = select(MarketPriceSnapshot).where(MarketPriceSnapshot.run_id == run_id)
@@ -345,7 +335,7 @@ async def list_snapshots(
         MarketPriceSnapshot.run_id == run_id
     )
     # Filtros que también acotan los contadores por color (los chips de arriba).
-    scope = _scope_conditions(enabled, match, origin, estimated, review, discarded)
+    scope = _scope_conditions(enabled, match, origin, estimated, review)
     scope += store_match.filter_conditions(source_key, [k for k in igual_keys if k])
     for cond in scope:
         base = base.where(cond)
@@ -396,7 +386,7 @@ async def list_snapshots(
     colors[NO_MEDIBLE] = no_medible
     # Chips aparte del color real: el estimado (solo productos sin idéntico) y
     # cuántos productos hay en cada estado, con los filtros de producto y origen.
-    base_scope = _scope_conditions(enabled, None, origin, None, review, discarded)
+    base_scope = _scope_conditions(enabled, None, origin, None, review)
     estimated_counts = dict(session.exec(
         select(MarketPriceSnapshot.estimated_color, func.count(MarketPriceSnapshot.id))  # type: ignore[arg-type]
         .where(MarketPriceSnapshot.run_id == run_id, MarketPriceSnapshot.ml_status != "ok",
@@ -410,15 +400,9 @@ async def list_snapshots(
         ).one() or 0)
         for name in ("igual", "solo_similar", "solo_diferente", "ninguno")
     }
-    items = store_match.decorate_items(session, run_id, [price_monitor.snapshot_to_dict(r) for r in rows])
-    if items:      # la marca de descartado va en todas las filas (también la del descartado publicado)
-        marks = {d.product_id: descartes.as_dict(d) for d in session.exec(select(SemaforoDescarte).where(
-            SemaforoDescarte.product_id.in_([i["product"]["id"] for i in items]))).all()}  # type: ignore[attr-defined]
-        for item in items:
-            item["discarded"] = marks.get(item["product"]["id"])
     return {
         "run_id": run_id,
-        "items": items,
+        "items": store_match.decorate_items(session, run_id, [price_monitor.snapshot_to_dict(r) for r in rows]),
         "sources": store_match.sources_meta(session),
         "stores_affect_color": store_match.affect_color_enabled(),
         "total": total,
@@ -431,11 +415,6 @@ async def list_snapshots(
         "para_confirmar": int(session.exec(
             select(func.count(MarketPriceSnapshot.id))  # type: ignore[arg-type]
             .where(MarketPriceSnapshot.run_id == run_id, *base_scope, *_match_condition("para_confirmar"))
-        ).one() or 0),
-        # El chip «Descartados»: cuántos de esta corrida sacó una persona (con los filtros de producto y origen).
-        "descartados": int(session.exec(
-            select(func.count(MarketPriceSnapshot.id))  # type: ignore[arg-type]
-            .where(MarketPriceSnapshot.run_id == run_id, *_scope_conditions(enabled, None, origin, None, review, True))
         ).one() or 0),
     }
 
@@ -604,82 +583,6 @@ async def undo_feedback(
     if result is None:
         raise HTTPException(404, "esa publicación no estaba marcada")
     return result
-
-
-# ─── Descartar / Reverificar un producto ──────────────────────────
-
-
-class DiscardBody(BaseModel):
-    reason: str | None = Field(default=None, max_length=descartes.REASON_MAX * 2)
-
-
-def _known_product(session: Session, product_id: str) -> None:
-    """404 si el semáforo nunca midió ese producto (no se descarta un id inventado)."""
-    if session.exec(select(MarketPriceSnapshot.id).where(MarketPriceSnapshot.product_id == product_id)
-                    .limit(1)).first() is None:
-        raise HTTPException(404, "el semáforo nunca midió ese producto")
-
-
-def _decider_or_admin(request: Request) -> str:
-    """Descartar saca al producto de la protección del semáforo: lo decide quien decide en la bandeja, o un admin."""
-    auth._reject_cross_site(request, _CROSS_SITE)
-    return auth.admin_username(request) or auth.require_decider(request)
-
-
-@router.post("/products/{product_id}/discard")
-async def discard_product(
-    request: Request,
-    body: DiscardBody | None = None,
-    product_id: str = Path(..., min_length=1, max_length=PRODUCT_ID_MAX_LEN),
-    session: Session = Depends(get_session),
-) -> dict[str, Any]:
-    """«Descartar»: saca el producto del semáforo (no se mide, no se busca en ML, Hugo nunca lo activa solo; ver
-    pricing/descartes.py). Quienes deciden en la bandeja (PRICE_REVIEW_DECIDERS) o un administrador. Idempotente."""
-    actor = _decider_or_admin(request)
-    _known_product(session, product_id)
-    raw = body.reason if body else None
-    reason = clean_line(raw, len(raw)) if raw else None
-    if reason and len(reason) > descartes.REASON_MAX:
-        raise HTTPException(400, f"el motivo puede tener hasta {descartes.REASON_MAX} caracteres")
-    mark, added = await asyncio.to_thread(descartes.discard, product_id, actor, reason or None)
-    return {"product_id": product_id, "discarded": mark, "already": not added}
-
-
-@router.delete("/products/{product_id}/discard")
-async def undiscard_product(
-    request: Request,
-    product_id: str = Path(..., min_length=1, max_length=PRODUCT_ID_MAX_LEN),
-) -> dict[str, Any]:
-    """«Volver a medir»: deshace «Descartar». La próxima corrida lo vuelve a medir y a buscar como antes."""
-    actor = _decider_or_admin(request)
-    if not await asyncio.to_thread(descartes.undo, product_id, actor):
-        raise HTTPException(404, "ese producto no estaba descartado")
-    return {"product_id": product_id, "removed": True}
-
-
-@router.post("/products/{product_id}/reverify", status_code=202)
-async def reverify_product(
-    request: Request,
-    product_id: str = Path(..., min_length=1, max_length=PRODUCT_ID_MAX_LEN),
-) -> dict[str, Any]:
-    """«Reverificar»: UNA búsqueda de ML con Apify para este producto ya, y su color recalculado (ver pricing/reverify.py).
-    Gasta del cupo diario de Apify: solo un administrador, como «Buscar ahora». 409/429 con el motivo si no se puede."""
-    user = auth.require_admin(request)
-    found = await asyncio.to_thread(reverify.blocker, product_id)
-    # Lo que bloquea se vuelve a mirar sin await en el medio: dos clics no lanzan dos búsquedas.
-    blocked = found or reverify.blocker_now(product_id)
-    if blocked is not None:
-        raise HTTPException(blocked[0], blocked[1])
-    task = reverify.start(product_id, user)
-    _background.add(task)
-    task.add_done_callback(_background.discard)
-    return {"status": "scheduled", "product_id": product_id}
-
-
-@router.get("/reverify")
-async def reverify_status(request: Request) -> dict[str, Any]:
-    """Las reverificaciones en curso y las de las últimas horas, por producto. Quién la pidió, solo a un admin."""
-    return {"items": reverify.states(with_actor=auth.admin_username(request) is not None)}
 
 
 # ─── Portón ya («Aplicar ahora») ──────────────────────────────────

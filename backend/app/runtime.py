@@ -547,18 +547,6 @@ SETTINGS_SCHEMA: list[SettingMeta] = [
         min=0, max=500, step=10, group="monitor",
     ),
     SettingMeta(
-        key="pm_reverify_daily_max",
-        label="Semáforo: «Reverificar» por día",
-        description=(
-            "Tope de búsquedas por día (UTC) del botón «Reverificar» del semáforo (una búsqueda de ML con Apify, "
-            "~USD 0,02). Es un cupo propio y ADEMÁS cada una descuenta del cupo de la noche, así los clics no se "
-            "comen la búsqueda nocturna. 0 = botón apagado."
-        ),
-        type="int", parser=int,
-        default_attr="pm_reverify_daily_max",
-        min=0, max=200, step=10, group="monitor",
-    ),
-    SettingMeta(
         key="luis_lens_enabled",
         label="Luis: Google Lens al recibir un producto (1 / 0)",
         description=(
