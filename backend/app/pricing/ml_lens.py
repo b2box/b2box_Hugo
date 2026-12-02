@@ -408,13 +408,14 @@ async def _drive(step: _Step, run: _Run, urls: list[str]) -> list | None:
 
 def _by_image(items: list, urls: list[str]) -> dict[int, dict]:
     """Cada ítem a su foto por `imageUrl` (la URL que se mandó, tal cual; el primero que llega); lo demás se descarta."""
-    index = {url: i for i, url in enumerate(urls)}
+    index: dict[str, list[int]] = {}
+    for i, url in enumerate(urls):
+        index.setdefault(url, []).append(i)                      # dos productos con la misma foto: el ítem es de los dos
     out: dict[int, dict] = {}
     for item in items[: len(urls) * 2]:
         url = item.get("imageUrl") if isinstance(item, dict) else None
-        idx = index.get(url) if isinstance(url, str) else None     # salida de un tercero: una lista acá no rompe la noche
-        if idx is not None and idx not in out:
-            out[idx] = item
+        for idx in index.get(url, []) if isinstance(url, str) else []:  # salida de un tercero: una lista acá no rompe la noche
+            out.setdefault(idx, item)
     return out
 
 
