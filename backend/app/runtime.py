@@ -623,6 +623,20 @@ SETTINGS_SCHEMA: list[SettingMeta] = [
         default_attr="oficina_result_ttl_days",
         min=1, max=90, step=1, group="monitor",
     ),
+    SettingMeta(
+        key="pm_keep_greens",
+        label="Semáforo: los verdes no vencen (acumular verdes)",
+        description=(
+            "1 = un producto que dio verde con el precio de ML que trajeron Apify o la oficina se queda con ese "
+            "precio aunque pasen los días del resultado, y no se vuelve a buscar: las búsquedas de la noche van a "
+            "los que no tienen dato. El color se recalcula igual cada noche con nuestro precio; si deja de ser "
+            "verde, vuelve a las reglas de siempre. El portón no activa con un dato viejo. 0 = los verdes vencen "
+            "y se re-buscan como antes."
+        ),
+        type="int", parser=int,
+        default_attr="pm_keep_greens",
+        min=0, max=1, step=1, group="monitor",
+    ),
     # Semáforo de precios contra Mercado Libre (app/pricing/price_monitor.py)
     SettingMeta(
         key="pm_mode",
