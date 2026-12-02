@@ -162,8 +162,8 @@ async def test_the_catalog_pass_never_activates_a_kept_green_with_old_data(gate)
     gate.enabled["k1"] = False
     gate.names["k1"] = "Organizador de cocina"
     counts = await price_gate.process_run(run, now=w.NOW)
-    assert counts == {"catalogo_verde_dudoso_a_bandeja": 1}, counts
-    assert [(i.product_id, i.state) for i in w.items()] == [("k1", pr.POR_ACTIVAR)]
+    assert counts == {"catalogo_verde_dato_viejo": 1}, counts
+    assert w.items() == [], "un verde acumulado viejo no abre ficha en la bandeja"
     assert gate.enabled == {"k1": False}
     assert gate.writes() == []
 

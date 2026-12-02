@@ -757,6 +757,10 @@ async def _catalog_green(snap: MarketPriceSnapshot, run_id: int, params: pr.Revi
         return "ficha_de_una_persona"
     decision = classify(snap, params, now, rules, category, sin_dato_ok=sin_dato)
     if decision.action != ACTIVAR:
+        if decision.reason == "verde_dudoso:dato_viejo":
+            # Verde acumulado (dato viejo, no se re-busca): cuenta como verde en el semáforo, pero ni se activa solo
+            # ni abre ficha; sin esto la bandeja se llena de verdes viejos que nadie pidió revisar.
+            return "verde_dato_viejo"
         if decision.reason.startswith(("verde_dudoso:", "precio_bajo", "ajuste:")):
             # Verde pero no firme: no se sube solo, queda en revisión (bandeja de Pao) con el motivo.
             await asyncio.to_thread(_ensure_item, snap, pr.POR_ACTIVAR, decision, now, run_id)
