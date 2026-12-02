@@ -73,7 +73,9 @@ TO_CONFIRM_IMAGE_MIN = 0.5
 ORIGINS = ("api", "web", "oficina")
 # color=: los cuatro del semáforo y "no_medible" (sin_dato que no se puede medir: sin precio en
 # Vendure, sin foto, sin nombre). "sin_dato" deja afuera a los no medibles.
-COLOR_FILTERS = (*COLORS, NO_MEDIBLE)
+# verificado: ya pasó por el semáforo con dato (verde, amarillo o rojo); lo que falta es sin dato / no medible.
+VERIFICADO = "verificado"
+COLOR_FILTERS = (*COLORS, NO_MEDIBLE, VERIFICADO)
 # Color estimado por similares: uno concreto o cualquiera.
 ESTIMATED_FILTERS = ("verde", "amarillo", "rojo", "any")
 # review=: lo que decidió la bandeja de Pao para los rojos: firme | dudoso | dudoso:<motivo>.
@@ -219,6 +221,8 @@ def _color_condition(color: str) -> list[Any]:
     if color == SIN_DATO:
         return [MarketPriceSnapshot.color == SIN_DATO,
                 MarketPriceSnapshot.unmeasurable.is_(None)]  # type: ignore[union-attr]
+    if color == VERIFICADO:
+        return [MarketPriceSnapshot.color.in_(("verde", "amarillo", "rojo"))]  # type: ignore[attr-defined]
     return [MarketPriceSnapshot.color == color]
 
 
@@ -405,7 +409,7 @@ async def list_snapshots(
         "page": page,
         "page_size": page_size,
         "has_more": (page + 1) * page_size < total,
-        "colors": {c: int(colors.get(c, 0)) for c in COLOR_FILTERS},
+        "colors": {c: int(colors.get(c, 0)) for c in (*COLORS, NO_MEDIBLE)},
         "estimated_colors": {c: int(estimated_counts.get(c, 0)) for c in ("verde", "amarillo", "rojo")},
         "states": states,
         "para_confirmar": int(session.exec(
