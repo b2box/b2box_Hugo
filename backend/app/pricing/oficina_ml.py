@@ -601,7 +601,10 @@ def build_queue(limit: int, *, now: datetime | None = None, claimer: str | None 
     lens: list[tuple[Any, ...]] = []
     expiring_rest: list[tuple[Any, ...]] = []
     for pid, ml_status, origin, name, enabled, captured in snaps:
-        if not name or captured < still_measured or pid in taken_by_others or pid in keep:
+        if not name or captured < still_measured or pid in taken_by_others:
+            continue
+        # Un rojo de la última corrida terminada manda sobre un verde de una corrida que no terminó.
+        if pid in keep and pid not in reds:
             continue
         if min_gap and pid in last_try and last_try[pid] > now - min_gap:
             continue
