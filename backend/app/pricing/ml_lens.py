@@ -4,21 +4,20 @@ Por qué: la búsqueda de ML usa NUESTRO nombre y el vendedor le pone otro, así
 IDÉNTICO. Este paso corre dentro del job de Apify (pricing/apify_ml_search.py), antes de armar la cola:
 
   1. elige hasta `pm_lens_daily_max` productos sin IDÉNTICO que ya se buscaron por texto (`eligible`);
-  2. pasa sus fotos por el actor `s-r/google-lens` (build fijado, lotes de 25, hasta 3 corridas a la vez);
-  3. de cada foto toma los matches de Mercado Libre y resuelve su `https://www.google.com/goto?…` con UN GET sin
-     seguir la redirección: el destino sale del `Location`. A ML no se le pide nada nunca;
+  2. pasa sus fotos por el actor `gio21/google-lens-scraper` (el de TrendRadar; build fijado, lotes de 5, hasta 3
+     corridas a la vez);
+  3. de cada foto toma los matches cuyo `link` ya es una publicación de un ML hispano (el actor da el link directo,
+     sin `google.com/goto`). Ni a Google ni a ML se le pide nada desde Hugo;
   4. del link de ML saca la consulta (el slug del título) y la guarda en `ml_lens_result`.
 
 La cola (`oficina_ml.build_queue(with_lens=True)`) ofrece esa consulta como una búsqueda más de Apify y el juez de
 siempre decide. Si ganó el IDÉNTICO, el snapshot queda con ml_variant="lens" y así se mide si Lens sirve.
 
-Seguridad: lo que vuelve del actor es de un tercero. Solo se le pega a `www.google.com/goto` (URL exacta, sin
-userinfo ni puerto) y solo se acepta un `Location` https a un dominio de ML hispano de la lista cerrada. La consulta
-sale de un slug externo: queda en letras, números y espacios antes de llegar a Apify o al juez. Los logs llevan
-contadores, nunca URLs ni el token.
+Seguridad: lo que vuelve del actor es de un tercero. Solo se acepta un link https (sin userinfo ni puerto) a un dominio
+de ML hispano de la lista cerrada, y no se abre: solo se lee su slug. La consulta sale de un slug externo: queda en
+letras, números y espacios antes de llegar a Apify o al juez. Los logs llevan contadores, nunca URLs ni el token.
 
-Gasto acotado: cupo diario atómico releído en cada lote, 3 errores seguidos de una foto la dejan sin_links 60 días, y si
-Google frena los goto (BRAKE_KEY) se saltean 2 noches y se prueba con pocas fotos antes de volver.
+Gasto acotado: cupo diario atómico releído en cada lote y 3 errores seguidos de una foto la dejan sin_links 60 días.
 """
 
 from __future__ import annotations
@@ -28,9 +27,9 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import unquote
 
 import httpx
 from sqlalchemy import and_, case
@@ -38,31 +37,25 @@ from sqlmodel import Session, func, select
 
 from app import runtime
 from app.clock import utcnow
-from app.db.models import MarketPriceSnapshot, MlLensResult, MlWebResult, Setting
+from app.db.models import MarketPriceSnapshot, MlLensResult, MlWebResult
 from app.db.session import engine
 from app.ingest.apify_1688 import _json, _request_bounded, _Run, allowed_image_url
 from app.pricing import apify_ml_search as ams
 from app.pricing import daily_budget, market_query, oficina_ml
-from app.notifier.dispatcher import notify
 from app.pricing.market_ml import _clean_https_parts, _host_in
 
 log = logging.getLogger(__name__)
 
 COUNTER_KEY = "_meta:ml_lens_today"
-# Freno que dura entre noches: el día (UTC, AAAA-MM-DD) en que Google frenó los goto. Las _BRAKE_SKIP_NIGHTS noches
-# siguientes no se lanza el actor; después se prueba con _PROBE_PHOTOS fotos y, si Google no frena, se suelta solo.
-BRAKE_KEY = "_meta:ml_lens_brake"
-_BRAKE_SKIP_NIGHTS = 2
-_PROBE_PHOTOS = 5
 # Errores seguidos de una foto: al tercero queda sin_links (60 días sin pagar otro intento).
 MAX_ATTEMPTS = 3
 # Actor y build en constantes, no en env: otro actor (u otro formato de salida) entra por PR.
-_ACTOR = "s-r/google-lens"
-_BUILD = "0.2.7"
+_ACTOR = "gio21/google-lens-scraper"
+_BUILD = "0.0.23"
 _ACTOR_TIMEOUT_S = 600
 _ACTOR_MEMORY_MB = 256
-_USD_PER_PHOTO = 0.005               # el actor cobra la foto con al menos un match
-_PHOTOS_PER_RUN = 25                 # el actor acepta 100; con 25 el dataset entra holgado en los 2 MB de _request_bounded
+_USD_PER_PHOTO = 0.01                # evento `image-searched`: solo la foto que Google buscó; sin cargo por arranque
+_PHOTOS_PER_RUN = 5                  # 20-40 s por foto: 5 entran holgadas en el timeout y en los 2 MB de _request_bounded
 _PARALLEL_RUNS = 3
 _STEP_DEADLINE_S = 15 * 60           # el paso nunca frena las búsquedas de ML (el semáforo corre 90 min después)
 _MAX_MATCHES = 100
@@ -75,13 +68,7 @@ _TEXT_PLAN_VARIANTS = 3              # contra qué plan de texto se deduplica
 ST_OK, ST_SIN_LINKS, ST_ERROR = "ok", "sin_links", "error"
 _NO_IGUAL = ("diferente", "similar", "ninguno")
 
-# Resolución de los goto.
-_GOTO_HOST = "www.google.com"
 _MAX_ML_PER_PHOTO = 10
-_RESOLVE_PARALLEL = 4
-_RESOLVE_TIMEOUT_S = 5.0
-_BLOCK_STREAK = 3
-_REDIRECTS = frozenset({301, 302, 303, 307, 308})
 _ML_AR = "mercadolibre.com.ar"
 # Respaldo cuando no hay link AR (decisión del usuario). Brasil nunca.
 _ML_HISPANIC = ("mercadolibre.com.mx", "mercadolibre.cl", "mercadolibre.com.co", "mercadolibre.com.uy",
@@ -177,78 +164,13 @@ def pick_queries(links: list[tuple[int, str]], plan: list[str]) -> list[dict[str
     return out
 
 
-# ─── Resolver los google.com/goto ──────────────────────────────────
-
-
-def goto_url(raw: object) -> str | None:
-    """La URL si es exactamente `https://www.google.com/goto?…` (sin userinfo ni puerto); None si no.
-    Anti-SSRF: la salida del actor es de un tercero y a otra cosa no se le hace ningún request."""
-    parts = _clean_https_parts(raw)
-    if parts is None or parts.hostname != _GOTO_HOST or parts.port is not None or parts.path != "/goto" or not parts.query:
-        return None
-    return parts._replace(netloc=_GOTO_HOST, fragment="").geturl()
-
-
-def _is_google_block(status: int, target: str) -> bool:
-    if status == 429:
-        return True
-    parts = urlsplit(target)
-    host = (parts.hostname or "").lower()
-    return host == "consent.google.com" or (_host_in(host, "google.com") and parts.path.startswith("/sorry"))
-
-
-_FAILED = object()      # el link no se pudo resolver por Google (freno, error, red): el producto queda en error y se reintenta
-
-
-class _Resolver:
-    """GET al goto sin seguir la redirección y sin leer el body; el destino es el `Location`. Como mucho
-    _RESOLVE_PARALLEL a la vez. Un 429, una redirección a /sorry o a consent y cualquier respuesta que no es una
-    redirección (200, 403, 5xx…) son fallas que suman a la racha: con _BLOCK_STREAK seguidas deja de resolver por esta
-    noche. Solo una redirección a algo que no es un ML hispano da None (ese link no sirve, sin reintentar)."""
-
-    def __init__(self, http: httpx.AsyncClient) -> None:
-        self.http = http
-        self.sem = asyncio.Semaphore(_RESOLVE_PARALLEL)
-        self.streak = 0
-        self.blocked = False
-
-    async def resolve(self, url: str) -> object:
-        """El link de ML aceptado (str), None si el goto no lleva a ML hispano, o _FAILED."""
-        async with self.sem:
-            if self.blocked:
-                return _FAILED
-            try:
-                status, location = await asyncio.wait_for(self._get(url), timeout=_RESOLVE_TIMEOUT_S)
-            except Exception as exc:  # noqa: BLE001
-                log.info("Google Lens: un goto no se pudo resolver (%s)", type(exc).__name__)
-                return _FAILED
-        target = urljoin(url, location) if location else ""
-        if status not in _REDIRECTS or _is_google_block(status, target):
-            self.streak += 1
-            if self.streak >= _BLOCK_STREAK and not self.blocked:
-                self.blocked = True
-                log.warning("Google Lens: Google frenó %d goto seguidos; no se resuelve más esta noche", self.streak)
-            return _FAILED
-        self.streak = 0
-        return target if _ml_domain(target) else None
-
-    async def _get(self, url: str) -> tuple[int, str]:
-        # Sin headers: el de Apify (Authorization) nunca viaja a Google.
-        async with self.http.stream("GET", url, timeout=httpx.Timeout(_RESOLVE_TIMEOUT_S),
-                                    follow_redirects=False) as resp:
-            return resp.status_code, resp.headers.get("location", "")
-
-
-def _ml_gotos(matches: list) -> list[tuple[int, str]]:
-    """(posición en Lens, goto) de los matches de Mercado Libre, como mucho _MAX_ML_PER_PHOTO."""
+def _ml_links(matches: list) -> list[tuple[int, str]]:
+    """(posición en Lens, link) de los matches cuyo `link` es de un ML hispano de la lista, como mucho _MAX_ML_PER_PHOTO."""
     out: list[tuple[int, str]] = []
     for pos, m in enumerate(matches, start=1):
-        if not isinstance(m, dict):
-            continue
-        source = m.get("source_domain")
-        url = goto_url(m.get("page_url") or m.get("url"))
-        if isinstance(source, str) and source.startswith("Mercado") and url:
-            out.append((pos, url))
+        link = m.get("link") if isinstance(m, dict) else None
+        if _ml_domain(link):
+            out.append((pos, link))
             if len(out) >= _MAX_ML_PER_PHOTO:
                 break
     return out
@@ -314,17 +236,16 @@ class LensReport:
     matches: int = 0
     ml_links: int = 0
     usd: float = 0.0
-    resolve_blocked: bool = False
-    # Hubo matches de Lens y ningún link de ML: Google pudo haber cambiado el goto (todo quedaría sin_links 60 días).
+    # Hubo matches de Lens y ningún link de ML: el actor pudo haber cambiado el formato (todo quedaría sin_links 60 días).
     suspicious: bool = False
-    # Corridas que informaron más que el techo de cobro (n · 0,005 · 1,5): [{run_id, usage_usd}].
+    # Corridas que informaron más que el techo de cobro (n · 0,01 · 1,5): [{run_id, usage_usd}].
     overcharged: list[dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return {"status": self.status, "reason": self.reason, "products": self.products,
                 "with_queries": self.with_queries, "sin_links": self.sin_links, "errors": self.errors,
                 "matches": self.matches, "ml_links": self.ml_links, "usd": round(self.usd, 6),
-                "resolve_blocked": self.resolve_blocked, "suspicious": self.suspicious,
+                "suspicious": self.suspicious,
                 "overcharged_runs": self.overcharged}
 
 
@@ -334,7 +255,6 @@ class _Step:
     headers: dict
     budget: int
     sem: asyncio.Semaphore
-    resolver: _Resolver
     rows: dict[str, MlLensResult]
     runs: list[_Run]
     report: LensReport
@@ -343,7 +263,7 @@ class _Step:
 
 
 def _actor_input(urls: list[str]) -> dict[str, Any]:
-    return {"image_urls": urls, "language": "es", "retries": 4}
+    return {"imageUrls": urls, "country": "AR", "language": "es"}
 
 
 def _max_charge(n: int) -> float:
@@ -353,46 +273,6 @@ def _max_charge(n: int) -> float:
 def _start_url(n: int) -> str:
     return (f"{ams.API_BASE}/acts/{_ACTOR.replace('/', '~')}/runs?timeout={_ACTOR_TIMEOUT_S}"
             f"&memory={_ACTOR_MEMORY_MB}&build={_BUILD}&maxTotalChargeUsd={_max_charge(n)}")
-
-
-def _brake_day() -> date | None:
-    """El día en que se puso el freno de Google, o None. Si la base no contesta: sin freno (el cupo es fail-closed)."""
-    try:
-        with Session(engine) as s:
-            row = s.get(Setting, BRAKE_KEY)
-        return date.fromisoformat(row.value) if row else None
-    except Exception as exc:  # noqa: BLE001
-        log.warning("Google Lens: no se pudo leer el freno (%s)", type(exc).__name__)
-        return None
-
-
-def _set_brake(day: date | None) -> None:
-    try:
-        with Session(engine) as s:
-            row = s.get(Setting, BRAKE_KEY)
-            if day is None:
-                if row is not None:
-                    s.delete(row)
-            elif row is None:
-                s.add(Setting(key=BRAKE_KEY, value=day.isoformat()))
-            else:
-                row.value = day.isoformat()
-            s.commit()
-    except Exception as exc:  # noqa: BLE001
-        log.warning("Google Lens: no se pudo guardar el freno (%s)", type(exc).__name__)
-
-
-async def _notify_brake(day: date) -> None:
-    retry = day + timedelta(days=_BRAKE_SKIP_NIGHTS + 1)
-    try:
-        await notify(
-            "Hugo: Google frenó Google Lens",
-            f"Google contestó {_BLOCK_STREAK} veces seguidas con un freno (429, /sorry, consent u otro error) al resolver "
-            f"los links de Google Lens. Las próximas {_BRAKE_SKIP_NIGHTS} noches no se lanza el actor de Lens (las "
-            f"búsquedas de ML siguen); el {retry.isoformat()} se prueba con {_PROBE_PHOTOS} fotos y, si Google ya no "
-            "frena, vuelve solo. Para apagarlo del todo: pm_lens_enabled = 0.")
-    except Exception as exc:  # noqa: BLE001
-        log.warning("Google Lens: no se pudo avisar el freno (%s)", type(exc).__name__)
 
 
 async def run_step(http: httpx.AsyncClient, headers: dict) -> LensReport:
@@ -414,33 +294,21 @@ async def run_step(http: httpx.AsyncClient, headers: dict) -> LensReport:
 
 
 async def _run(http: httpx.AsyncClient, headers: dict, report: LensReport) -> None:
-    today = utcnow().date()
-    brake = await asyncio.to_thread(_brake_day)
-    if brake is not None and today <= brake + timedelta(days=_BRAKE_SKIP_NIGHTS):
-        retry = brake + timedelta(days=_BRAKE_SKIP_NIGHTS + 1)
-        report.status = "stopped"
-        report.reason = (f"Google frenó los goto el {brake.isoformat()}: no se lanza Lens hasta el "
-                         f"{retry.isoformat()} (prueba con {_PROBE_PHOTOS} fotos)")
-        log.warning("Google Lens: %s", report.reason)
-        return
     budget = daily_max()
     left = budget - await asyncio.to_thread(daily_budget.used_today, COUNTER_KEY)
     if left <= 0:
         report.status, report.reason = "over_budget", f"cupo diario agotado ({budget})"
         return
-    probe = brake is not None              # pasaron las noches salteadas: pocas fotos para ver si Google sigue frenando
-    picked = await asyncio.to_thread(eligible, min(left, _PROBE_PHOTOS) if probe else left)
+    picked = await asyncio.to_thread(eligible, left)
     if not picked:
         report.reason = "no hay productos para lensear"
         return
-    level = await ams._actor_permission(http, _ACTOR, headers)
-    if level != ams._REQUIRED_PERMISSION:
-        report.status = "stopped"
-        report.reason = (f"el actor corre con permisos {level}, se exige {ams._REQUIRED_PERMISSION}" if level
-                         else "no se pudo confirmar que el actor corra con permisos limitados")
+    refusal = ams.permission_refusal(await ams._actor_permission(http, _ACTOR, headers))
+    if refusal:
+        report.status, report.reason = "stopped", refusal
         log.warning("Google Lens: %s", report.reason)
         return
-    step = _Step(http, headers, budget, asyncio.Semaphore(_PARALLEL_RUNS), _Resolver(http), {}, [], report)
+    step = _Step(http, headers, budget, asyncio.Semaphore(_PARALLEL_RUNS), {}, [], report)
     batches = [picked[i:i + _PHOTOS_PER_RUN] for i in range(0, len(picked), _PHOTOS_PER_RUN)]
     try:
         await asyncio.wait_for(asyncio.gather(*(_one_run(step, b) for b in batches)), timeout=_STEP_DEADLINE_S)
@@ -454,13 +322,6 @@ async def _run(http: httpx.AsyncClient, headers: dict, report: LensReport) -> No
         report.status, report.reason = "stopped", "se apagó durante el paso (pm_lens_enabled = 0)"
     elif step.out_of_budget and not report.reason:
         report.status, report.reason = "over_budget", f"cupo diario agotado ({budget}) o no se pudo reservar"
-    report.resolve_blocked = step.resolver.blocked
-    if step.resolver.blocked:
-        await asyncio.to_thread(_set_brake, today)
-        await _notify_brake(today)
-    elif probe and step.rows:
-        await asyncio.to_thread(_set_brake, None)
-        log.info("Google Lens: la prueba después del freno pasó, se suelta el freno")
     for row in step.rows.values():
         report.products += 1
         report.matches += row.n_matches
@@ -474,7 +335,7 @@ async def _run(http: httpx.AsyncClient, headers: dict, report: LensReport) -> No
             report.errors += 1
     report.suspicious = report.matches > 0 and report.ml_links == 0
     if report.suspicious:
-        log.warning("Google Lens: %d matches y ningún link de ML resuelto: revisar los goto de Google", report.matches)
+        log.warning("Google Lens: %d matches y ningún link de ML: revisar el formato del actor", report.matches)
 
 
 async def _one_run(step: _Step, batch: list[tuple[str, str, str]]) -> None:
@@ -508,11 +369,11 @@ async def _one_run(step: _Step, batch: list[tuple[str, str, str]]) -> None:
             step.report.overcharged.append({"run_id": run.run_id, "usage_usd": round(run.usage_usd, 6)})
         if items is None:
             return
-        by_index = _by_input_index(items, len(batch))
-        with_matches = sum(1 for item in by_index.values() if _matches(item))
-        per_photo = round(max(run.usage_usd, with_matches * _USD_PER_PHOTO) / len(batch), 6)
-        await asyncio.gather(*(_photo(step, pid, name, by_index.get(i), per_photo)
-                               for i, (pid, _, name) in enumerate(batch)))
+        by_index = _by_image(items, [url for _, url, _ in batch])
+        searched = sum(1 for item in by_index.values() if not item.get("error"))
+        per_photo = round(max(run.usage_usd, searched * _USD_PER_PHOTO) / len(batch), 6)
+        for i, (pid, _, name) in enumerate(batch):
+            _photo(step, pid, name, by_index.get(i), per_photo)
 
 
 async def _drive(step: _Step, run: _Run, urls: list[str]) -> list | None:
@@ -545,37 +406,36 @@ async def _drive(step: _Step, run: _Run, urls: list[str]) -> list | None:
     return items if isinstance(items, list) else None
 
 
-def _by_input_index(items: list, n: int) -> dict[int, dict]:
-    """Cada ítem a su foto por `input_index` (entero dentro del rango, el primero que llega); lo demás se descarta."""
+def _by_image(items: list, urls: list[str]) -> dict[int, dict]:
+    """Cada ítem a su foto por `imageUrl` (la URL que se mandó, tal cual; el primero que llega); lo demás se descarta."""
+    index: dict[str, list[int]] = {}
+    for i, url in enumerate(urls):
+        index.setdefault(url, []).append(i)                      # dos productos con la misma foto: el ítem es de los dos
     out: dict[int, dict] = {}
-    for item in items[: n * 2]:
-        idx = item.get("input_index") if isinstance(item, dict) else None
-        if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < n and idx not in out:
-            out[idx] = item
+    for item in items[: len(urls) * 2]:
+        url = item.get("imageUrl") if isinstance(item, dict) else None
+        for idx in index.get(url, []) if isinstance(url, str) else []:  # salida de un tercero: una lista acá no rompe la noche
+            out.setdefault(idx, item)
     return out
 
 
 def _matches(item: dict | None) -> list:
-    matches = item.get("matches") if isinstance(item, dict) and not item.get("error") else None
+    matches = item.get("visualMatches") if isinstance(item, dict) and not item.get("error") else None
     return matches[:_MAX_MATCHES] if isinstance(matches, list) else []
 
 
-async def _photo(step: _Step, pid: str, name: str, item: dict | None, usd: float) -> None:
+def _photo(step: _Step, pid: str, name: str, item: dict | None, usd: float) -> None:
     row = step.rows[pid]
     row.usd = usd
     if item is None or item.get("error"):
         return                                              # Lens no pudo con esta foto: error, se reintenta
     matches = _matches(item)
     row.n_matches = len(matches)
-    gotos = _ml_gotos(matches)
-    resolved = await asyncio.gather(*(step.resolver.resolve(url) for _, url in gotos))
-    links = [(pos, loc) for (pos, _), loc in zip(gotos, resolved) if isinstance(loc, str)]
+    links = _ml_links(matches)
     row.n_ml_links = len(links)
     queries = pick_queries(links, market_query.query_variants(name, _TEXT_PLAN_VARIANTS) if name else [])
-    if not queries and any(r is _FAILED for r in resolved):
-        return                                              # sin consulta y con un link sin resolver: error, se reintenta
     row.queries = json.dumps(queries, ensure_ascii=False)
-    row.status = ST_OK if queries else ST_SIN_LINKS         # con consulta vale aunque algún otro goto haya fallado
+    row.status = ST_OK if queries else ST_SIN_LINKS
 
 
 def _save(rows: list[MlLensResult]) -> None:

@@ -1,6 +1,6 @@
 """QA de Google Lens en el semáforo (feat/semaforo-google-lens): bordes que test_ml_lens.py no cubre.
 
-Sin red: el mismo mundo falso de test_ml_lens.py (MockTransport de httpx para Apify y www.google.com/goto). Los
+Sin red: el mismo mundo falso de test_ml_lens.py (MockTransport de httpx para Apify). Los
 defectos que encontró QA (D1, D2) ya están arreglados y sus tests corren como tests normales.
 """
 
@@ -17,7 +17,6 @@ from sqlmodel import Session, delete, select
 
 from app import auth, runtime, security
 from app import main as main_mod
-from app.clock import utcnow
 from app.config import Settings
 from app.db.models import AuditLog, MlWebResult, Setting
 from app.db.session import engine
@@ -27,9 +26,6 @@ from tests.test_apify_ml_search import TOKEN, env  # noqa: F401
 from tests.test_ml_lens import (  # noqa: F401
     LONG, World, _eligible, _lens_item, _lens_row, _lens_rows, _ml_match, _snap, _text, lens,  # lens: fixture
 )
-
-GOTO = "https://www.google.com/goto?url=CAESxyz"
-
 
 class PathWorld(World):
     """World que además anota método y path de cada request (para ver que ni se lee el actor de Lens)."""
@@ -63,7 +59,7 @@ async def test_qa_apagado_ni_lee_el_actor_de_lens_ni_toca_su_cupo_y_ml_busca_tex
     world = PathWorld().install(monkeypatch)
     report = await ams.run_search()
     assert not any("google-lens" in path for _, path in world.paths), "con Lens apagado no se le pide nada al actor"
-    assert world.google == [] and set(world.hosts) == {"api.apify.com"}
+    assert set(world.hosts) == {"api.apify.com"}
     assert daily_budget.used_today(ml_lens.COUNTER_KEY) == 0
     assert world.ml_queries == [market_query.query_variants("Mochila urbana impermeable", 3)[0]]
     assert report.lens_searches == 0 and report.lens["status"] == "disabled"
@@ -84,7 +80,7 @@ async def test_qa_dos_pasos_lens_a_la_vez_no_pasan_el_tope(monkeypatch):
     headers = {"Authorization": f"Bearer {TOKEN}"}
     a, b = await asyncio.gather(ml_lens.run_step(http, headers), ml_lens.run_step(http, headers))
     await http.aclose()
-    assert sum(len(body["image_urls"]) for _, body in world.lens_starts) == 3
+    assert sum(len(body["imageUrls"]) for _, body in world.lens_starts) == 3
     assert daily_budget.used_today(ml_lens.COUNTER_KEY) == 3
     assert a.products + b.products == 3 and "over_budget" in (a.status, b.status)
 
@@ -95,7 +91,7 @@ async def test_qa_tres_corridas_el_mismo_dia_no_pasan_el_tope(monkeypatch):
     runtime.set_value("pm_lens_daily_max", 4)
     world = World().install(monkeypatch)
     reports = [await ams.run_search() for _ in range(3)]
-    assert sum(len(body["image_urls"]) for _, body in world.lens_starts) == 4
+    assert sum(len(body["imageUrls"]) for _, body in world.lens_starts) == 4
     assert [r.lens["status"] for r in reports] == ["ok", "over_budget", "over_budget"]
 
 
@@ -113,113 +109,9 @@ async def test_qa_si_falla_solo_la_reserva_de_lens_no_se_lensea_y_ml_sigue(monke
     monkeypatch.setattr(daily_budget, "_reserve_cas", flaky)
     world = World().install(monkeypatch)
     report = await ams.run_search()
-    assert world.lens_starts == [] and world.google == [] and _lens_rows() == {}
+    assert world.lens_starts == [] and _lens_rows() == {}
     assert report.lens["status"] == "over_budget" and report.lens["products"] == 0
     assert world.ml_queries == [market_query.query_variants("Mochila urbana impermeable", 3)[0]]
-
-
-# ─── 3. Resolver los goto ──────────────────────────────────────────
-
-
-def _resolver(handler) -> tuple[ml_lens._Resolver, list[httpx.Request], httpx.AsyncClient]:
-    seen: list[httpx.Request] = []
-
-    async def wrapped(request: httpx.Request) -> httpx.Response:
-        seen.append(request)
-        return await handler(request) if asyncio.iscoroutinefunction(handler) else handler(request)
-
-    http = httpx.AsyncClient(transport=httpx.MockTransport(wrapped))
-    return ml_lens._Resolver(http), seen, http
-
-
-@pytest.mark.parametrize("location, accepted", [
-    ("https://www.mercadolibre.com.ar/organizador-bambu/p/MLA1", True),
-    ("https://articulo.mercadolibre.com.mx/MLM-1-lampara-led-_JM", True),
-    ("https://www.mercadolibre.cl/lampara-led/p/MLC1", True),
-    ("https://WWW.MERCADOLIBRE.COM.AR/organizador-bambu", True),
-    ("http://www.mercadolibre.com.ar/organizador-bambu/p/MLA1", False),
-    ("https://www.mercadolibre.com.ar.evil.com/organizador-bambu/p/MLA1", False),
-    ("https://evilmercadolibre.com.ar/organizador-bambu/p/MLA1", False),
-    ("https://www.mercadolibre.com.ar@evil.com/organizador-bambu", False),
-    ("https://evil.com@www.mercadolibre.com.ar/organizador-bambu", False),
-    ("https://www.mercadolibre.com.ar:8443/organizador-bambu", False),
-    ("https://www.mercadolibre.com.ar./organizador-bambu", False),
-    ("https://www.mercadolibre.com.ar\\@evil.com/organizador-bambu", False),
-    ("https://www.mercadolivre.com.br/organizador-bambu/p/MLB1", False),
-    ("https://www.mercadolibre.com/organizador-bambu", False),
-    ("https://www.mercadolibre.com.br/organizador-bambu", False),
-    ("https://click1.mercadoclicks.com/organizador-bambu", False),
-    ("javascript:alert(1)", "error"),          # httpx no puede ni armar el request siguiente: error, se reintenta
-    ("", False),
-])
-async def test_qa_el_location_solo_vale_si_es_https_a_un_ml_hispano_y_no_se_sigue(location, accepted):
-    resolver, seen, http = _resolver(lambda r: httpx.Response(302, headers={"location": location} if location else {}))
-    got = await resolver.resolve(GOTO)
-    await http.aclose()
-    if accepted == "error":
-        assert got is ml_lens._FAILED
-    else:
-        assert isinstance(got, str) is accepted and got is not ml_lens._FAILED
-    assert len(seen) == 1 and seen[0].url.host == "www.google.com", "un solo GET, sin seguir la redirección"
-    assert not resolver.blocked and resolver.streak == 0
-
-
-async def test_qa_un_200_con_location_no_es_un_link():
-    """D2: lo que no es una redirección es una falla de Google (error, se reintenta, suma a la racha), no «no lleva a ML»."""
-    resolver, _, http = _resolver(lambda r: httpx.Response(200, headers={"location": "https://www.mercadolibre.com.ar/a-b"}))
-    assert await resolver.resolve(GOTO) is ml_lens._FAILED and resolver.streak == 1
-    await http.aclose()
-
-
-async def test_qa_los_frenos_tienen_que_ser_seguidos_y_despues_no_sale_ningun_request():
-    plan = iter([httpx.Response(429), httpx.Response(302, headers={"location": "/sorry/index?continue=x"}),
-                 httpx.Response(302, headers={"location": "https://www.mercadolibre.com.ar/a-b"}),
-                 httpx.Response(429), httpx.Response(302, headers={"location": "https://consent.google.com/ml"}),
-                 httpx.Response(429)])
-    resolver, seen, http = _resolver(lambda r: next(plan))
-    got = [await resolver.resolve(GOTO) for _ in range(5)]
-    assert not resolver.blocked and got[2] == "https://www.mercadolibre.com.ar/a-b", "un 302 bueno corta la racha"
-    assert all(g is ml_lens._FAILED for i, g in enumerate(got) if i != 2)
-    assert await resolver.resolve(GOTO) is ml_lens._FAILED and resolver.blocked
-    assert await resolver.resolve(GOTO) is ml_lens._FAILED and len(seen) == 6, "bloqueado: no se le pega más a Google"
-    await http.aclose()
-
-
-async def test_qa_un_goto_que_no_contesta_corta_a_los_5_s_y_no_cuenta_como_freno(monkeypatch):
-    monkeypatch.setattr(ml_lens, "_RESOLVE_TIMEOUT_S", 0.05)
-
-    async def slow(request):
-        await asyncio.sleep(1)
-        return httpx.Response(302, headers={"location": "https://www.mercadolibre.com.ar/a-b"})
-
-    resolver, _, http = _resolver(slow)
-    assert await resolver.resolve(GOTO) is ml_lens._FAILED and resolver.streak == 0
-    await http.aclose()
-    assert ml_lens._RESOLVE_TIMEOUT_S == 0.05 and ml_lens._RESOLVE_PARALLEL == 4 and ml_lens._BLOCK_STREAK == 3
-
-
-@pytest.mark.usefixtures("lens")
-async def test_qa_el_freno_corta_rapido_deja_error_reintenta_a_las_20_h_y_ml_sigue(monkeypatch):
-    _eligible(3)
-    _snap("400", "Mochila urbana impermeable")
-    items = lambda urls: [_lens_item(i, u, [_ml_match(f"AR{k}") for k in range(5)]) for i, u in enumerate(urls)]  # noqa: E731
-    world = World(lens_items=items, goto=lambda token: httpx.Response(429)).install(monkeypatch)
-    report = await ams.run_search()
-    assert report.lens["resolve_blocked"] is True and report.lens["errors"] == 3
-    assert len(world.google) <= ml_lens._BLOCK_STREAK + ml_lens._RESOLVE_PARALLEL - 1, len(world.google)
-    assert world.ml_queries == [market_query.query_variants("Mochila urbana impermeable", 3)[0]]
-    now = utcnow()
-    assert {p for p, _, _ in ml_lens.eligible(10, now=now + timedelta(hours=19))} == {"400"}   # recién buscado por texto
-    assert {p for p, _, _ in ml_lens.eligible(10, now=now + timedelta(hours=21))} == {"200", "201", "202", "400"}
-
-
-@pytest.mark.parametrize("status", [503, 403])
-@pytest.mark.usefixtures("lens")
-async def test_qa_un_error_de_google_que_no_es_429_deja_el_producto_en_error(monkeypatch, status):
-    _eligible(1)
-    World(goto=lambda token: httpx.Response(status)).install(monkeypatch)
-    await ams.run_search()
-    assert _lens_rows()["200"].status == "error"
 
 
 # ─── 4. Slug → consulta ────────────────────────────────────────────

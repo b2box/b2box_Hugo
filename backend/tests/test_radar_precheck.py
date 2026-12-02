@@ -251,7 +251,7 @@ async def test_search_pending_uses_apify_with_its_own_cap_and_records_spend(clie
     runtime.set_value("radar_precheck_enabled", 1)
     settings = get_settings()
     monkeypatch.setattr(settings, "apify_token", "t" * 30, raising=False)
-    monkeypatch.setattr(settings, "apify_meli_search_actor", "devcake/mercadolibre-scraper", raising=False)
+    monkeypatch.setattr(settings, "apify_meli_search_actor", "sourabhbgp/mercadolibre-scraper", raising=False)
     monkeypatch.setattr(settings, "apify_meli_search_build", "", raising=False)
     monkeypatch.setattr(settings, "apify_meli_search_concurrency", 4, raising=False)
     for ref in ("A1", "A2", "A3"):
@@ -304,7 +304,7 @@ async def test_search_pending_needs_the_switch_the_token_and_limited_permissions
     monkeypatch.setattr(get_settings(), "apify_token", "", raising=False)
     assert await radar_precheck.search_pending() == {"sin_apify": 1}
     monkeypatch.setattr(get_settings(), "apify_token", "t" * 30, raising=False)
-    monkeypatch.setattr(get_settings(), "apify_meli_search_actor", "devcake/mercadolibre-scraper", raising=False)
+    monkeypatch.setattr(get_settings(), "apify_meli_search_actor", "sourabhbgp/mercadolibre-scraper", raising=False)
     monkeypatch.setattr(get_settings(), "apify_meli_search_build", "", raising=False)
     radar_precheck.submit([item("P1")], "luis")
 

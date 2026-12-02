@@ -914,8 +914,9 @@ La key vive en el `.env` de la Mac y en Coolify; rotarla es borrar la línea, `-
 ### Búsqueda web de ML con Apify (fuente 2c: la cola de la oficina, desde el servidor)
 
 Desde el 20-oct ML bloquea también a la Mac de la oficina en la primera búsqueda de la noche. `pricing/apify_ml_search.py`
-toma **la misma cola** (`oficina_ml.build_queue`) y busca con el actor `devcake/mercadolibre-scraper` (build fijado en
-`APIFY_MELI_SEARCH_BUILD`, default `1.0.103`; el actor va por lista blanca). Guarda por el mismo `oficina_ml.ingest`, en
+toma **la misma cola** (`oficina_ml.build_queue`) y busca con el actor `sourabhbgp/mercadolibre-scraper` en modo `search`
+(el mismo que usa TrendRadar; build fijado en `APIFY_MELI_SEARCH_BUILD`, default `0.0.227`; el actor va por lista blanca:
+`devcake/mercadolibre-scraper`, el de antes del 02-dic, ya no está y deja la noche `disabled`). Guarda por el mismo `oficina_ml.ingest`, en
 `ml_web_result` con `origin = apify`: el semáforo lo usa exactamente igual que lo de la Mac. La Mac sigue funcionando.
 
 - **Cuándo:** job `apify_ml_search` del scheduler, `APIFY_MELI_SEARCH_CRON_UTC` (default `30 4 * * *` = 01:30 ART, antes
@@ -930,16 +931,21 @@ toma **la misma cola** (`oficina_ml.build_queue`) y busca con el actor `devcake/
   vuelve a recibir la cola de siempre.
 - **Una búsqueda paga por producto cada N días** (dashboard, `apify_meli_search_min_days`, default **15**, 0 = sin tope):
   la cola de Apify no ofrece ningún producto con un intento (de cualquier estado) más nuevo que eso, sea rojo, variante
-  de texto o Lens. Es el tope de gasto por producto: ~USD 0,02 cada 15 días. Con el tope, los rojos ya no se re-buscan
+  de texto o Lens. Es el tope de gasto por producto: ~USD 0,015 cada 15 días. Con el tope, los rojos ya no se re-buscan
   cada 2 noches para la bandeja; la Mac de la oficina (gratis) no tiene este tope.
 - **Permisos del actor:** antes de cada noche Hugo lee `GET /v2/acts/{actor}` y exige
   `actorPermissionLevel = LIMITED_PERMISSIONS` (el actor no puede tocar otros recursos de la cuenta con nuestro token).
   Si es otro valor o no viene, no corre: queda `stopped` en el audit log y se avisa por el notifier (mail / webhook).
-- **Una corrida del actor por producto**, de a lotes de `APIFY_MELI_SEARCH_CONCURRENCY` (4) en paralelo. El actor acepta
-  varias consultas, pero sus publicaciones no dicen qué consulta las trajo y una repetida sale una sola vez: agrupar
-  atribuiría publicaciones al producto equivocado. Se guardan las primeras `pm_ml_web_max_results` (8) de las 20 que cobra.
-- **Costo:** USD 0,001 por publicación con mínimo de 20 por consulta + USD 0,00005 por arranque ≈ **USD 0,02 por búsqueda**
-  (200 por día ≈ USD 4). Cada corrida lleva `maxItems=20` y `maxTotalChargeUsd=0.03`; se imputa para arriba y queda en el
+  El motivo dice cuál fue: `FULL_PERMISSIONS`, o `no se pudo confirmar…: HTTP 403 al leer el actor (el token no puede
+  leer el actor…)` / `HTTP 404…` / `HTTP 401 (token inválido)` / `Apify no informó el nivel de permisos` / error de red.
+  Un 403 o 404 con un actor nuevo suele ser un token de Apify **con alcance limitado** que no incluye ese actor.
+- **Una corrida del actor por producto** (`searchQuery` es una sola consulta), de a lotes de
+  `APIFY_MELI_SEARCH_CONCURRENCY` (4) en paralelo. Input: `{"mode": "search", "country": "AR", "searchQuery": …,
+  "maxItems": 10, "scrapeProductDetails": false, "sortBy": "relevance", "condition": "new"}` (sin patrocinadas, el default
+  del actor). Se guardan las primeras `pm_ml_web_max_results` (8) de las 10 que cobra.
+- **Costo:** USD 0,001 por fila + USD 0,005 por arranque ≈ **USD 0,015 por búsqueda** (200 por día ≈ USD 3; en el plan
+  gratis de Apify la fila es 0,002 y lo informa `usageTotalUsd`). Cada corrida lleva `maxItems=10` y
+  `maxTotalChargeUsd=0.03`; se imputa para arriba y queda en el
   audit log (`apify_ml_search_run`: búsquedas, publicaciones, `usd_imputado`). Una corrida que informa más del doble del
   techo (USD 0,06) se loguea como warning y va en `overcharged_runs` del audit.
 - **Validación:** id de ML, título, precio numérico finito > 0 con moneda, link https de `mercadolibre.com.ar` (otro host →
@@ -947,9 +953,8 @@ toma **la misma cola** (`oficina_ml.build_queue`) y busca con el actor `devcake/
   pasa, queda `error` (no `empty`: el producto sigue en la cola y no salta a la siguiente variante). Corrida que no termina
   en `APIFY_MELI_SEARCH_TIMEOUT_S` (120) → se aborta y queda `error`. 401/402/403/404 o 6 errores seguidos frenan la noche
   y se avisa por el notifier.
-- **Ventas:** el actor no trae un número de ventas, solo `sold_quantity_text` (texto, y según su esquema más bien con
-  `enrichDetailPage`, que no se usa). Si viene con la forma «+100 vendidos» / «+5 mil vendidos» se pasa a `sold_quantity`;
-  cualquier otra forma queda sin dato. En la práctica, sin la página de detalle, lo esperable es que no venga.
+- **Ventas:** `soldQuantity` del actor (el piso que muestra la tarjeta: «+5 mil vendidos» llega como 5000) pasa a
+  `sold_quantity` si es un entero entre 0 y 10⁹; si no viene, sin dato.
 - **La Mac y Apify no buscan lo mismo:** quien toma un producto lo reserva en `ml_web_claim` y la cola no se lo ofrece al
   otro mientras la reserva esté viva.
   - La Mac reserva su cola al pedirla por **90 min**, y la reserva **se desliza**: cada lote que manda renueva las que le
@@ -984,27 +989,20 @@ siempre. Corre al principio del job `apify_ml_search` (sin cron nuevo) y solo si
 - **Reintentos con tope:** `ml_lens_result.attempts` cuenta los errores seguidos de una foto (vuelve a 0 con un `ok` o
   `sin_links`). Al **tercero** la fila queda `sin_links`: 60 días sin pagar otro intento. Si después vuelve a fallar,
   vuelve a quedar `sin_links` al toque (la racha no se reinicia hasta que salga bien).
-- **Actor:** `s-r/google-lens` build `0.2.7` (constantes: otro actor entra por PR), solo con `LIMITED_PERMISSIONS`; si no,
-  `lens.status = stopped` y la búsqueda de ML sigue. Lotes de 25 fotos, hasta 3 corridas a la vez, `maxTotalChargeUsd =
-  n · 0,005 · 1,5` (USD 0,005 por foto con match + 0,002 por arranque). Una corrida que informa más que ese techo se
+- **Actor:** `gio21/google-lens-scraper` build `0.0.23` (el de TrendRadar; constantes: otro actor entra por PR), solo con
+  `LIMITED_PERMISSIONS`; si no, `lens.status = stopped` (con el mismo motivo detallado que la búsqueda) y la búsqueda de ML
+  sigue. Input `{"imageUrls": […], "country": "AR", "language": "es"}`; cada registro vuelve con su `imageUrl` y así se
+  asigna a su foto. Lotes de 5 fotos (20-40 s cada una), hasta 3 corridas a la vez, `maxTotalChargeUsd = n · 0,01 · 1,5`
+  (**USD 0,01 por foto buscada**, sin cargo por arranque; una foto que Google rechaza no se cobra y queda `error`). Una corrida que informa más que ese techo se
   loguea como warning y va a `overcharged_runs` (del paso Lens y del audit). El paso entero tiene **15 min**: lo que no
   terminó se aborta y queda `error`. Se guarda con un upsert por fila (`INSERT … ON CONFLICT (product_id) DO UPDATE`):
   una fila que falla no se lleva las demás, ya pagas.
-- **Los `google.com/goto`:** se resuelven en el momento con un GET a `https://www.google.com/goto?…` (la URL exacta: otra
-  cosa no genera ningún request), sin seguir la redirección, sin leer el body, timeout 5 s, 4 a la vez y 10 por foto. Del
-  `Location` solo se acepta https a `mercadolibre.com.ar` o a un ML hispano (`.com.mx .cl .com.co .com.uy .com.pe .com.ve
-  .com.ec`); Brasil nunca. **Hugo nunca le pide nada a ML.** Solo una redirección a algo que no es ese ML da «no sirve»;
-  un `429`, una redirección a `google.com/sorry` o `consent.google.com` y **cualquier respuesta que no es redirección**
-  (200, 403, 5xx) son fallas: el producto queda `error` (se reintenta a las 20 h) y suman a la racha. Si con los links que
-  sí se resolvieron ya hay consulta, la foto queda `ok` igual. Los logs llevan contadores, no URLs.
-- **Freno de Google:** tres fallas seguidas cortan la noche (`lens.resolve_blocked = true`, lo pendiente queda `error`),
-  se guarda el día en `settings` (`_meta:ml_lens_brake`) y se avisa por el notifier (mail / webhook). Las **2 noches
-  siguientes** no se lanza el actor de Lens (`lens.status = stopped`, warning en el log; las búsquedas de ML siguen). La
-  tercera noche se prueba con **5 fotos**: si Google ya no frena, el freno se suelta solo; si frena de nuevo, se vuelve a
-  poner. Para cortarlo del todo: `pm_lens_enabled = 0`. Para soltarlo antes: `DELETE FROM settings WHERE key =
-  '_meta:ml_lens_brake';`.
-- **Noche sospechosa:** si hubo matches de Lens y ningún link de ML resuelto, `lens.suspicious = true` y warning en el
-  log (Google pudo haber cambiado los goto y todo quedaría `sin_links` 60 días).
+- **Links de ML:** el actor trae el `link` directo de cada página (no hay `google.com/goto`). Se toman hasta 10 por foto
+  que sean https (sin userinfo ni puerto) a `mercadolibre.com.ar` o a un ML hispano (`.com.mx .cl .com.co .com.uy .com.pe
+  .com.ve .com.ec`); Brasil nunca. **Hugo no les pide nada ni a Google ni a ML**: del link solo se lee el slug. Los logs
+  llevan contadores, no URLs.
+- **Noche sospechosa:** si hubo matches de Lens y ningún link de ML, `lens.suspicious = true` y warning en el log (el actor
+  pudo haber cambiado el formato y todo quedaría `sin_links` 60 días).
 - **Consulta:** **una por producto** (decisión del 03-nov), primero links AR por posición en Lens, hispanos solo si no
   hay AR. Slug en minúsculas sin guiones, sin la última palabra si el slug mide ≥ 56 (ML la corta a medias), solo letras,
   números y espacios, ≤ 120 caracteres y ≥ 2 palabras, distinta del plan de texto del producto. Sin ninguna:
@@ -1020,7 +1018,7 @@ siempre. Corre al principio del job `apify_ml_search` (sin cron nuevo) y solo si
 - **Medición:** si el IGUAL con precio salió de un resultado `lens`, el snapshot queda `ml_variant = lens` y el resumen de
   la corrida lo da como `oficina.n_lens_ok` («(Z por Google Lens)» en la línea del buscador). El audit
   `apify_ml_search_run` lleva `lens` (status, products, with_queries, sin_links, errors, matches, ml_links, usd,
-  resolve_blocked, suspicious, overcharged_runs) y `lens_searches`.
+  suspicious, overcharged_runs) y `lens_searches`.
 
 Cuánto costó cada ganado (Postgres):
 
@@ -1476,6 +1474,19 @@ Opcionales: `PM_LLM_TIMEOUT_S` (30) y, para estimar el costo,
 `PM_LLM_PRICE_IN_PER_M` / `PM_LLM_PRICE_OUT_PER_M` (USD por millón de tokens;
 0.20 / 1.60 por default). La base URL tiene que ser `https://` (si no, el
 juez queda apagado); el cliente no reintenta solo y es uno por corrida.
+
+**Respaldo** (opcional, vacío = sin respaldo): `PM_LLM_FALLBACK_BASE_URL`,
+`PM_LLM_FALLBACK_API_KEY`, `PM_LLM_FALLBACK_MODEL` (los tres, y la base
+`https://`) y, para el costo, `PM_LLM_FALLBACK_PRICE_IN_PER_M` /
+`PM_LLM_FALLBACK_PRICE_OUT_PER_M` (0 = los del principal). Si el
+principal contesta **401, 402 o 403** (sin crédito o sin permiso: el 23-nov
+OpenRouter dio 402 y la corrida se cortó sin IDÉNTICO), la misma consulta
+(mismos mensajes y fotos, con el modelo y el `extra_body` por default del
+host del respaldo) va al respaldo **en el acto** y no cuenta como falla del
+juez. `llm_usage` la registra con el proveedor y el modelo del respaldo.
+Otros errores (429 tras los reintentos, 5xx, timeout) no pasan al respaldo.
+Ojo: las fotos viajan como las decidió el principal (`PM_LLM_IMAGE_MODE`); un
+respaldo MiMo necesita `base64`. Solo el juez del semáforo usa el respaldo.
 
 **Pensamiento apagado.** MiMo v2.6 y los Qwen híbridos piensan por default:
 gastan todo `max_tokens` razonando y devuelven el contenido vacío (MiMo pro
@@ -2025,7 +2036,7 @@ prendida, el portón revisa las medidas él mismo con los datos de hoy.
 Cómo mide: espera ~45 s desde el último aviso del producto (el que sube manda varios seguidos); solo productos apagados,
 nunca medidos, sin ficha viva y que vienen de una subida (link de proveedor de 1688 o unidos a lo que mandó el radar); uno
 a la vez y nunca con la corrida de la noche en curso. Primero la API de Mercado Libre (gratis); si no da un idéntico con
-precio, **una** búsqueda web con el actor de Apify de la noche (~USD 0,02), con cupo propio. El juez por IA no se usa (un
+precio, **una** búsqueda web con el actor de Apify de la noche (~USD 0,015), con cupo propio. El juez por IA no se usa (un
 idéntico confirmado solo por el juez no es «firme»). El snapshot se guarda en la última corrida terminada: el producto
 aparece hoy en el semáforo y la noche siguiente se vuelve a medir. Un producto a medio subir (sin precio o sin foto), o
 que no se pudo medir en ese momento (el índice de fotos todavía no está listo después de un reinicio, o no queda cupo de
@@ -2111,7 +2122,7 @@ Para que Luis no pague búsquedas en 1688 de productos que no compiten. Misma au
   medido_at, factor}`.
 
 **Búsqueda en ML: Apify** (el camino vigente desde que ML bloquea a la oficina y al servidor): `radar_precheck.search_pending`
-usa `apify_ml_search.search_one` (actor `devcake/mercadolibre-scraper`, permisos limitados obligatorios), reserva cada
+usa `apify_ml_search.search_one` (actor `sourabhbgp/mercadolibre-scraper`, permisos limitados obligatorios), reserva cada
 `pc-<id>` con `oficina_ml.claim`, gasta su **cupo propio** `radar_precheck_apify_daily_max` (50/día UTC, aparte del de la
 noche), guarda por `oficina_ml.ingest` (origen `apify`, con los **vendidos** que trae el actor) y anota cada corrida en
 `apify_spend` (etiqueta `radar_precheck`). Corre al recibir el POST y cada 15 min (job `radar_precheck_process`). Respaldo:
@@ -2730,7 +2741,7 @@ Ver `.env.example`. Las críticas:
   e `INSTALL_BROWSER=true` (build) — el navegador (Camoufox) que usan /verify, /app/lookup
   y la búsqueda web de ML del semáforo. **Sin `BROWSER_PROXY` la búsqueda web queda apagada.**
 - `PM_LLM_BASE_URL`, `PM_LLM_API_KEY`, `PM_LLM_MODEL` — juez IA opcional del semáforo
-  (opcionales: `PM_LLM_IMAGE_MODE`, `PM_LLM_EXTRA_BODY`; ver "Juez IA"). El mismo modelo revisa las medidas antes de
+  (opcionales: `PM_LLM_IMAGE_MODE`, `PM_LLM_EXTRA_BODY` y el respaldo `PM_LLM_FALLBACK_*`; ver "Juez IA"). El mismo modelo revisa las medidas antes de
   que el portón active solo un verde (ver «Todo el catálogo apagado y la guarda de medidas»).
 - `VENDURE_MASTER_BOX_FIELDS` — custom fields de la caja master en la variante (largo, ancho, alto, peso bruto, piezas,
   CBM; separados por coma). Default `ctnLength,ctnWidth,ctnHeight,ctnGrossWeight,pcsPerCtn,cbmPerCtn`. Vacío = no se lee.

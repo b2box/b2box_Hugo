@@ -28,7 +28,7 @@ from app.pricing import apify_ml_search as ams
 from app.pricing import daily_budget, oficina_ml
 
 TOKEN = "apify_api_SECRETO_ml_search_no_tiene_que_salir_4321"
-ACTOR = "devcake/mercadolibre-scraper"
+ACTOR = "sourabhbgp/mercadolibre-scraper"
 NAMES = [
     "Organizador de cocina bambú", "Lámpara escritorio LED", "Mochila urbana impermeable",
     "Termo acero inoxidable", "Auriculares bluetooth deportivos", "Cafetera italiana aluminio",
@@ -49,7 +49,7 @@ def env(monkeypatch):
     settings = get_settings()
     monkeypatch.setattr(settings, "apify_token", TOKEN, raising=False)
     monkeypatch.setattr(settings, "apify_meli_search_actor", ACTOR, raising=False)
-    monkeypatch.setattr(settings, "apify_meli_search_build", "1.0.103", raising=False)
+    monkeypatch.setattr(settings, "apify_meli_search_build", "0.0.227", raising=False)
     monkeypatch.setattr(settings, "apify_meli_search_timeout_s", 30, raising=False)
     monkeypatch.setattr(settings, "apify_meli_search_concurrency", 4, raising=False)
     monkeypatch.setattr(ams, "_POLL_INTERVAL_S", 0.0)
@@ -79,13 +79,17 @@ def _snaps(n: int = len(NAMES)) -> list[str]:
 
 def _item(query: str, k: int, run: int, **over) -> dict:
     ref = f"MLA{run * 1000 + k}"
+    # Una fila del modo `search` de sourabhbgp/mercadolibre-scraper (forma del README del actor, build 0.0.227).
     item = {
-        "name": f"{query} publicación {k}", "price": 15000 + k, "currency": "ARS", "ml_id": ref,
-        "url_item": f"https://articulo.mercadolibre.com.ar/MLA-{run * 1000 + k}-algo",
-        "vendor_name": "Tienda Uno", "seller": "Tienda Uno",
-        "thumbnail": "https://http2.mlstatic.com/D_NQ_NP_123-MLA456_789-I.webp",
-        "image_item": [], "free_shipping": True, "domain_id": "MLA-KITCHEN", "category_id": "MLA1234",
-        "official_store": None, "original_price": None, "discount_percent": None,
+        "mode": "search", "country": "AR", "siteId": "MLA", "itemId": ref, "productId": None,
+        "catalogProductId": None, "userProductId": None, "title": f"{query} publicación {k}",
+        "url": f"https://articulo.mercadolibre.com.ar/MLA-{run * 1000 + k}-algo",
+        "listingUrl": f"https://articulo.mercadolibre.com.ar/MLA-{run * 1000 + k}-algo",
+        "thumbnail": "https://http2.mlstatic.com/D_NQ_NP_123-MLA456_789-I.webp", "brand": None,
+        "price": 15000 + k, "currency": "ARS", "originalPrice": None, "availability": "InStock",
+        "position": k + 1, "condition": "NewCondition", "freeShipping": True, "soldQuantity": None,
+        "sellerName": "Tienda Uno", "isOfficialStore": None, "isSponsored": False, "domainId": "MLA-KITCHEN",
+        "categoryId": "MLA1234", "searchQuery": query,
     }
     item.update(over)
     return item
@@ -95,9 +99,11 @@ class FakeApify:
     """Hace de la API de Apify. Cada corrida devuelve `per_run` publicaciones con la consulta que recibió.
     `behavior`: ok | hang (RUNNING para siempre) | fail (FAILED). `start_status`: HTTP al lanzar."""
 
-    def __init__(self, behavior: str = "ok", *, per_run: int = 20, items_for=None, start_status: int = 201,
-                 permission: str | None = "LIMITED_PERMISSIONS", usage: float = 0.001):
+    def __init__(self, behavior: str = "ok", *, per_run: int = 10, items_for=None, start_status: int = 201,
+                 permission: str | None = "LIMITED_PERMISSIONS", usage: float = 0.001,
+                 read_actor_status: int = 200):
         self.behavior = behavior
+        self.read_actor_status = read_actor_status
         self.permission = permission
         self.usage = usage
         self.per_run = per_run
@@ -118,8 +124,10 @@ class FakeApify:
     async def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         path = request.url.path
-        if request.method == "GET" and path == "/v2/acts/devcake~mercadolibre-scraper":
-            data = {"id": "act1", "name": "mercadolibre-scraper", "username": "devcake"}
+        if request.method == "GET" and path == "/v2/acts/sourabhbgp~mercadolibre-scraper":
+            if self.read_actor_status != 200:
+                return httpx.Response(self.read_actor_status, json={"error": {"message": f"token {TOKEN}"}})
+            data = {"id": "act1", "name": "mercadolibre-scraper", "username": "sourabhbgp"}
             if self.permission is not None:
                 data["actorPermissionLevel"] = self.permission
             return httpx.Response(200, json={"data": data})
@@ -127,7 +135,7 @@ class FakeApify:
             if self.start_status not in (200, 201):
                 return httpx.Response(self.start_status, json={"error": {"message": f"token {TOKEN}"}})
             n = len(self.queries) + 1
-            self.queries[n] = json.loads(request.content)["queries"]
+            self.queries[n] = [json.loads(request.content)["searchQuery"]]
             self._in_flight += 1
             self.max_in_flight = max(self.max_in_flight, self._in_flight)
             return httpx.Response(201, json={"data": {"id": f"run{n}", "status": "READY",
@@ -208,12 +216,12 @@ async def test_el_input_del_actor_y_el_token(env, monkeypatch):
     await ams.run_search()
 
     start = next(r for r in fake.requests if r.method == "POST" and r.url.path.endswith("/runs"))
-    assert start.url.path == "/v2/acts/devcake~mercadolibre-scraper/runs"
-    assert dict(start.url.params) == {"timeout": "30", "memory": "512", "maxItems": "20",
-                                      "maxTotalChargeUsd": "0.03", "build": "1.0.103"}
+    assert start.url.path == "/v2/acts/sourabhbgp~mercadolibre-scraper/runs"
+    assert dict(start.url.params) == {"timeout": "30", "memory": "512", "maxItems": "10",
+                                      "maxTotalChargeUsd": "0.03", "build": "0.0.227"}
     body = json.loads(start.content)
-    assert body == {"queries": body["queries"], "country": "AR", "maxItems": 20, "enrichDetailPage": False,
-                    "sort": "relevance", "condition": "new"}
+    assert body == {"mode": "search", "country": "AR", "searchQuery": NAMES[0], "maxItems": 10,
+                    "scrapeProductDetails": False, "sortBy": "relevance", "condition": "new"}
     for req in fake.requests:
         assert req.headers["authorization"] == f"Bearer {TOKEN}"
         assert TOKEN not in str(req.url)
@@ -363,27 +371,28 @@ def test_los_settings_nuevos_quedan_auditados_y_apagados_por_defecto():
 
 
 @pytest.mark.parametrize("over", [
-    {"url_item": "https://evil.example.com/MLA-1"},
-    {"url_item": "https://www.mercadolibre.com.mx/algo"},
-    {"url_item": "https://articulo.mercadolibre.com.ar.evil.com/MLA-1"},
-    {"url_item": "http://articulo.mercadolibre.com.ar/MLA-1"},
-    {"url_item": "javascript:alert(1)"},
-    {"url_item": None, "permalink": None},
+    {"listingUrl": "https://evil.example.com/MLA-1"},
+    {"listingUrl": "https://www.mercadolibre.com.mx/algo"},
+    {"listingUrl": "https://articulo.mercadolibre.com.ar.evil.com/MLA-1"},
+    {"listingUrl": "http://articulo.mercadolibre.com.ar/MLA-1"},
+    {"listingUrl": "javascript:alert(1)"},
+    {"listingUrl": None, "url": None},
+    {"listingUrl": None, "url": "https://evil.example.com/MLA-1"},
     {"price": 0}, {"price": -5}, {"price": float("nan")}, {"price": float("inf")}, {"price": True},
     {"price": "gratis"}, {"price": None}, {"price": 10**12},
     {"currency": None}, {"currency": "pesos"},
-    {"ml_id": "MLM123"}, {"ml_id": "MLA12x"}, {"ml_id": 123},
-    {"name": ""}, {"name": None},
+    {"itemId": "MLM123"}, {"itemId": "MLA12x"}, {"itemId": 123},
+    {"title": ""}, {"title": None},
 ])
 def test_publicacion_invalida_se_descarta(over):
     assert ams.to_wire(_item("termo", 1, 1, **over)) is None
 
 
 def test_publicacion_valida_se_normaliza():
-    wire = ams.to_wire(_item("termo", 1, 1, price="15001.5", name="Termo\n<b>acero</b>​",
-                             url_item="https://www.mercadolibre.com.ar/termo/p/MLA987654#reviews",
+    wire = ams.to_wire(_item("termo", 1, 1, price="15001.5", title="Termo\n<b>acero</b>​",
+                             listingUrl="https://www.mercadolibre.com.ar/termo/p/MLA987654#reviews",
                              thumbnail="https://evil.example.com/x.jpg",
-                             image_item=["https://http2.mlstatic.com/D_1-O.jpg"]))
+                             images=["https://http2.mlstatic.com/D_1-O.jpg"]))
     assert wire is not None
     assert wire["price_cents"] == 1_500_150
     assert "\n" not in wire["name"] and "​" not in wire["name"]
@@ -391,7 +400,7 @@ def test_publicacion_valida_se_normaliza():
     assert wire["catalog_id"] == "MLA987654"
     assert wire["image_urls"] == ["https://http2.mlstatic.com/D_1-O.jpg"]
     # Un click-tracker de publicidad se cambia por el link canónico del id.
-    ad = ams.to_wire(_item("termo", 1, 1, url_item="https://click1.mercadolibre.com.ar/mclics/clicks/x"))
+    ad = ams.to_wire(_item("termo", 1, 1, listingUrl="https://click1.mercadolibre.com.ar/mclics/clicks/x"))
     assert ad["permalink"] == "https://articulo.mercadolibre.com.ar/MLA-1001"
 
 
@@ -403,8 +412,8 @@ async def test_salida_invalida_se_descarta_y_lo_valido_se_guarda(env, monkeypatc
         return [
             "no soy un objeto", None, [1, 2],
             _item(query, 2, n, price=float("nan")),
-            _item(query, 3, n, url_item="https://evil.example.com/MLA-3"),
-            _item(query, 4, n, ml_id="DROP TABLE"),
+            _item(query, 3, n, listingUrl="https://evil.example.com/MLA-3"),
+            _item(query, 4, n, itemId="DROP TABLE"),
             good, dict(good),                        # repetida: una sola vez
         ]
 
@@ -420,15 +429,15 @@ async def test_salida_invalida_se_descarta_y_lo_valido_se_guarda(env, monkeypatc
 async def test_todo_invalido_es_error_y_el_producto_queda_en_la_cola(env, monkeypatch):
     """Publicaciones que vinieron y ninguna sirve no es "ML no tiene nada": un empty pasaría a la siguiente variante."""
     _snaps(1)
-    FakeApify(items_for=lambda q, n: [_item(q, k, n, price=-1) for k in range(20)]).install(monkeypatch)
+    FakeApify(items_for=lambda q, n: [_item(q, k, n, price=-1) for k in range(10)]).install(monkeypatch)
 
     report = await ams.run_search()
 
     assert report.errors == 1 and report.empty == 0
     (row,) = _rows()
     assert row.status == "error" and "validación" in (row.reason or "")
-    # Se cobraron las 20: se imputa eso, no el peor caso ni cero.
-    assert report.usd_imputado == pytest.approx(20 * 0.001 + 0.00005)
+    # Se cobraron las 10 filas y el arranque: se imputa eso, no el peor caso ni cero.
+    assert report.usd_imputado == pytest.approx(10 * 0.001 + 0.005)
     assert [i["product_id"] for i in oficina_ml.build_queue(10)] == ["100"]
 
 
@@ -448,7 +457,7 @@ async def test_corrida_colgada_se_aborta(env, monkeypatch):
     (row,) = _rows()
     assert row.status == "error" and "abortada" in row.reason
     # Se imputa el peor caso: no se sabe cuánto alcanzó a cobrar.
-    assert report.usd_imputado == pytest.approx(0.02005)
+    assert report.usd_imputado == pytest.approx(0.015)
     # Un error no es resultado: el producto sigue en la cola para la próxima.
     assert [i["product_id"] for i in oficina_ml.build_queue(10)] == ["100"]
 
@@ -478,8 +487,8 @@ async def test_la_corrida_queda_en_el_audit_log(env, monkeypatch):
         (row,) = s.exec(select(AuditLog).where(AuditLog.action == "apify_ml_search_run")).all()
     data = json.loads(row.after)
     assert data["searches"] == 2 and data["results"] == 16
-    # 20 publicaciones cobradas + el arranque, por corrida.
-    assert math.isclose(data["usd_imputado"], 2 * (20 * 0.001 + 0.00005), rel_tol=1e-6)
+    # 10 filas cobradas + el arranque, por corrida.
+    assert math.isclose(data["usd_imputado"], 2 * (10 * 0.001 + 0.005), rel_tol=1e-6)
     assert row.notified is True
 
 
@@ -753,7 +762,8 @@ async def test_actor_sin_permisos_limitados_no_corre_avisa_y_audita(env, monkeyp
     report = await ams.run_search()
 
     assert report.status == "stopped" and report.fatal and fake.starts == 0 and _used() == 0
-    assert ("FULL_PERMISSIONS" in report.reason) if permission else ("no se pudo confirmar" in report.reason)
+    assert ("FULL_PERMISSIONS" in report.reason) if permission else (
+        "no se pudo confirmar" in report.reason and "no informó el nivel" in report.reason)
     assert len(sent) == 1 and "Apify" in sent[0][0]
     with Session(engine) as s:
         (row,) = s.exec(select(AuditLog).where(AuditLog.action == "apify_ml_search_run")).all()
@@ -800,14 +810,60 @@ async def test_cobro_informado_de_mas_se_avisa_en_el_log_y_el_audit(env, monkeyp
     assert report.usd_imputado == pytest.approx(0.07)
 
 
-@pytest.mark.parametrize("text,expected", [
-    ("+100 vendidos", 100), ("+5 mil vendidos", 5000), ("1.234 vendidos", 1234), ("+1 vendido", 1),
-    ("Nuevo | +50 vendidos", None), ("muchos vendidos", None), ("+100 sold", None), (None, None), (100, None),
-    ("+999999999999 vendidos", None),
+@pytest.mark.parametrize("value,expected", [
+    (100, 100), (5000, 5000), (0, 0), (None, None), ("+100 vendidos", None), (True, None), (-1, None),
+    (1.5, None), (10**12, None),
 ])
-def test_ventas_del_texto_del_actor(text, expected):
-    wire = ams.to_wire(_item("termo", 1, 1, sold_quantity_text=text))
+def test_ventas_del_actor(value, expected):
+    wire = ams.to_wire(_item("termo", 1, 1, soldQuantity=value))
     assert wire["sold_quantity"] == expected
+
+
+def test_fila_real_del_actor_se_normaliza():
+    """Una fila con la forma del README del actor (catálogo, con el ítem en listingUrl)."""
+    row = {
+        "mode": "search", "country": "AR", "siteId": "MLA", "productId": None, "catalogProductId": "MLA51031278",
+        "userProductId": "MLAU5730597098", "title": "Termo Stanley 1 L Verde",
+        "url": "https://www.mercadolibre.com.ar/termo-stanley-1-l-verde/p/MLA51031278",
+        "listingUrl": "https://www.mercadolibre.com.ar/termo-stanley-1-l-verde/p/MLA51031278"
+                      "?pdp_filters=item_id%3AMLA6489903634",
+        "thumbnail": "https://http2.mlstatic.com/D_NQ_NP_932596-MLA85448196988_062025-F.jpg", "brand": "Stanley",
+        "price": 85999, "currency": "ARS", "itemId": "MLA6489903634", "soldQuantity": 10000,
+        "domainId": "MLA-THERMOSES", "sellerName": "Stanley", "isOfficialStore": True, "position": 1,
+    }
+    wire = ams.to_wire(row)
+    assert wire == {
+        "id": "MLA6489903634", "name": "Termo Stanley 1 L Verde",
+        "image_urls": ["https://http2.mlstatic.com/D_NQ_NP_932596-MLA85448196988_062025-F.jpg"],
+        "permalink": row["listingUrl"], "domain_id": "MLA-THERMOSES", "price_cents": 8_599_900,
+        "currency": "ARS", "brand": "Stanley", "seller": "Stanley", "sold_quantity": 10000,
+        "catalog_id": "MLA51031278",
+    }
+
+
+@pytest.mark.parametrize("status,expected", [
+    (401, "HTTP 401 al leer el actor (token inválido)"),
+    (403, "HTTP 403 al leer el actor (el token no puede leer el actor"),
+    (404, "HTTP 404 al leer el actor (el actor no existe"),
+    (500, "HTTP 500 al leer el actor (error de Apify)"),
+])
+async def test_el_guardia_dice_por_que_no_pudo_leer_el_actor(env, monkeypatch, status, expected):
+    _snaps(1)
+    monkeypatch.setattr(ams, "notify", lambda *a: asyncio.sleep(0))
+    fake = FakeApify(read_actor_status=status).install(monkeypatch)
+
+    report = await ams.run_search()
+
+    assert report.status == "stopped" and report.fatal and fake.starts == 0
+    assert report.reason.startswith("no se pudo confirmar que el actor corra con permisos limitados: " + expected)
+    assert TOKEN not in report.reason
+
+
+def test_permission_refusal():
+    assert ams.permission_refusal("LIMITED_PERMISSIONS") is None
+    assert ams.permission_refusal("FULL_PERMISSIONS") == (
+        "el actor corre con permisos FULL_PERMISSIONS, se exige LIMITED_PERMISSIONS")
+    assert ams.permission_refusal("").endswith("sin dato")
 
 
 # ── Tope de gasto por producto: una búsqueda paga cada `apify_meli_search_min_days` ──
