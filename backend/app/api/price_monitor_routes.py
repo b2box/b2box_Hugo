@@ -638,6 +638,40 @@ async def gate_apply_now_status() -> dict[str, Any]:
     return {"running": price_gate.gate_lock.locked(), "last": _last_apply or None}
 
 
+@router.post("/apify-search/run", status_code=202)
+async def apify_search_run_now(request: Request) -> dict[str, Any]:
+    """Corre YA la búsqueda de ML con Apify de la noche (la cola de la oficina). Mismos topes diarios y mismo cupo que la
+    noche: si hoy ya se gastó el cupo, sale sin gastar. Solo un administrador."""
+    from app.pricing import apify_ml_search
+    from app.scheduler import jobs  # import tardío: jobs arrastra todo el scheduler
+
+    user = auth.require_admin(request)
+    if apify_ml_search._job_lock.locked():
+        raise HTTPException(409, "La búsqueda de Apify ya está corriendo.")
+    task = asyncio.create_task(_apify_now(jobs, user))
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+    return {"status": "scheduled", "daily_max": int(runtime.get("apify_meli_search_daily_max") or 0)}
+
+
+async def _apify_now(jobs: Any, user: str) -> None:
+    report = await jobs.apify_ml_search(trigger="manual")
+    log.info("búsqueda Apify «a mano» (%s): %s", user, report.get("status"))
+    _last_apify.clear()
+    _last_apify.update({"by": user, "at": utcnow().isoformat(), "report": report})
+
+
+# Resultado de la última búsqueda a mano de este proceso (para verla sin entrar a los logs).
+_last_apify: dict[str, Any] = {}
+
+
+@router.get("/apify-search/run")
+async def apify_search_run_status() -> dict[str, Any]:
+    from app.pricing import apify_ml_search
+
+    return {"running": apify_ml_search._job_lock.locked(), "last": _last_apify or None}
+
+
 @router.get("/gate/auto-actions")
 async def gate_auto_actions(request: Request, days: int = Query(7, ge=1, le=365),
                             limit: int = Query(500, ge=1, le=2000)) -> dict[str, Any]:
