@@ -1621,6 +1621,11 @@ async def _evaluate_catalog(run_id: int, trigger: str, products: list[VendurePro
 
     web, web_status = _make_web(run_id)
     try:
+        # Verdes acumulados: primero se rescatan los que perdieron su resultado (idempotente).
+        await asyncio.to_thread(oficina_ml.restore_greens)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("price_monitor #%s: no se pudieron rescatar los verdes acumulados: %s", run_id, exc)
+    try:
         oficina = await asyncio.to_thread(oficina_ml.load_fresh)
     except Exception as exc:  # noqa: BLE001  (un problema con la tabla de la oficina no puede tirar la corrida)
         log.warning("price_monitor #%s: no se pudieron leer los resultados de la oficina: %s", run_id, exc)

@@ -99,6 +99,13 @@ _RUN_FINISHED = ("ok", "degraded")
 SNAPSHOT_MAX_AGE = timedelta(days=3)
 # Los resultados se purgan por tiempo (nunca antes de que venza el TTL, con margen).
 RESULT_RETENTION = timedelta(days=30)
+# Verdes acumulados (`pm_keep_greens`): se recuperan los verdes medidos desde acá (la primera corrida con Apify con
+# 190 verdes; después se fueron venciendo por TTL). Solo con precio de Apify / la oficina: la API y la web del servidor
+# buscan en cada corrida (congelar su verde les cortaría la búsqueda) y las tiendas se miden cada noche aparte.
+KEEP_GREENS_SINCE = datetime(2026, 11, 14)
+KEEP_GREENS_WINDOW = timedelta(days=60)
+# Origen de un resultado armado con el último snapshot verde (`restore_greens`): no es una búsqueda.
+ORIGIN_RESTORED = "rescate"
 
 # Quién reserva productos de la cola (ver `claim`). La reserva de la Mac es CORTA y DESLIZANTE: 90 min desde que pide
 # la cola, y cada lote que manda la renueva (manda uno cada ~3 min mientras busca). Un GET repetido NO la estira. Lo
@@ -151,6 +158,89 @@ def configured_key() -> str | None:
 
 def ttl() -> timedelta:
     return timedelta(days=int(runtime.get("oficina_result_ttl_days")))
+
+
+def _kept_green_filter():
+    """Verdes acumulados (`pm_keep_greens`): productos cuya última medición CON IDÉNTICO con precio (`ml_status` ok,
+    desde KEEP_GREENS_SINCE) dio VERDE con un precio que trajeron Apify o la oficina. Las mediciones sin dato de
+    después (el resultado venció) no cuentan: así se recuperan los verdes que se perdieron por TTL. Si la última
+    medición con precio dio amarillo o rojo (cambió nuestro precio), ya no es un verde acumulado."""
+    last_priced = (select(func.max(MarketPriceSnapshot.id))
+                   .where(MarketPriceSnapshot.ml_status == "ok",
+                          # Ventana acotada: un verde acumulado se vuelve a medir cada noche, así que 60 días sobran.
+                          MarketPriceSnapshot.captured_at >= max(KEEP_GREENS_SINCE,  # type: ignore[operator]
+                                                                 utcnow() - KEEP_GREENS_WINDOW))
+                   .group_by(MarketPriceSnapshot.product_id))
+    return and_(MarketPriceSnapshot.id.in_(last_priced),  # type: ignore[union-attr]
+                MarketPriceSnapshot.color == semaforo.VERDE,
+                MarketPriceSnapshot.match_origin == ORIGIN_OFICINA)
+
+
+def kept_greens(s: Session) -> set[str]:
+    """Los ids de los verdes acumulados (ver `_kept_green_filter`). Su último resultado `ok` no vence por TTL ni se
+    purga, y la cola no los vuelve a buscar: el color se recalcula cada noche contra nuestro precio y, si deja de ser
+    verde, vuelve a las reglas de siempre. Vacío con `pm_keep_greens` en 0."""
+    if not int(runtime.get("pm_keep_greens")):
+        return set()
+    return set(s.exec(select(MarketPriceSnapshot.product_id).where(_kept_green_filter())).all())
+
+
+def restore_greens(*, now: datetime | None = None) -> int:
+    """Rescate de los verdes cuyo resultado ya se purgó: a cada verde acumulado sin ningún resultado `ok` se le guarda
+    uno armado con los idénticos con precio de su último snapshot verde, con la fecha de ese dato (así la bandeja y el
+    portón lo ven viejo y no activan nada con él). El semáforo lo vuelve a pasar por el mismo filtro y recalcula el
+    color con nuestro precio de hoy. Idempotente: el que ya tiene un resultado ok no se toca. Devuelve cuántos rescató."""
+    if not int(runtime.get("pm_keep_greens")):
+        return 0
+    now = now or utcnow()
+    variants = market_query.clamp_variants(runtime.get("pm_ml_query_variants"))
+    restored = 0
+    with Session(engine) as s:
+        snaps = s.exec(select(MarketPriceSnapshot).where(_kept_green_filter())).all()
+        with_ok = set(s.exec(select(MlWebResult.product_id).where(MlWebResult.status == ST_OK).distinct()).all())
+        pending = {snap.product_id for snap in snaps} - with_ok
+        # Índice único (product_id, fetched_at): una fila empty/blocked del mismo segundo tiraría abajo todo el lote.
+        taken = set(s.exec(select(MlWebResult.product_id, MlWebResult.fetched_at)
+                           .where(MlWebResult.product_id.in_(pending))).all()) if pending else set()  # type: ignore[attr-defined]
+        for snap in snaps:
+            # Solo si no le queda NINGÚN resultado ok: uno armado nunca puede quedar más nuevo que el dato real.
+            if snap.product_id in with_ok:
+                continue
+            seen = (snap.data_at or snap.captured_at).replace(microsecond=0)
+            if (snap.product_id, seen) in taken:
+                continue
+            cands = sanitize_candidates([_entry_to_wire(m) for m in _json_entries(snap.matched_listings)],
+                                        HARD_MAX_CANDIDATES)
+            if not cands:
+                continue
+            plan = market_query.query_variants(snap.product_name or "", variants)
+            s.add(MlWebResult(product_id=snap.product_id, query=(plan[0] if plan else snap.product_name or "")[:200],
+                              fetched_at=seen, received_at=now, origin=ORIGIN_RESTORED, status=ST_OK,
+                              candidates=json.dumps([candidate_to_wire(c) for c in cands]), n_candidates=len(cands)))
+            restored += 1
+        s.commit()
+    if restored:
+        log.info("verdes acumulados: %s rescatados de su último snapshot verde", restored)
+    return restored
+
+
+def _json_entries(raw: str | None) -> list[dict[str, Any]]:
+    try:
+        data = json.loads(raw or "[]")
+    except ValueError:
+        return []
+    return [m for m in data if isinstance(m, dict)] if isinstance(data, list) else []
+
+
+def _entry_to_wire(m: dict[str, Any]) -> dict[str, Any]:
+    """Un idéntico guardado en el snapshot (`price_monitor._listing_entry` + precios) en la forma de la Mac. Se vuelve a
+    sanear como todo lo que entra a la tabla."""
+    prices = [p for p in (m.get("prices_cents") or []) if isinstance(p, int) and p > 0]
+    sellers = m.get("sellers") or []
+    return {"id": m.get("ml_id"), "name": m.get("title"), "image_urls": [m.get("image_url")],
+            "permalink": m.get("permalink"), "price_cents": semaforo.median_cents(prices) or m.get("median_cents"),
+            "currency": "ARS", "brand": m.get("brand") or "",
+            "seller": sellers[0] if sellers and isinstance(sellers[0], str) else ""}
 
 
 # ─── Saneo de lo que manda la Mac ──────────────────────────────────
@@ -401,7 +491,8 @@ def _insert(s: Session, fresh: list[CleanResult], report: IngestReport, origin: 
 def _prune(s: Session, product_ids: set[str], now: datetime) -> None:
     """Retención. Por producto se conservan los últimos KEEP_RESULTS_PER_PRODUCT resultados (ok / empty) Y, aparte, los
     últimos KEEP_RESULTS_PER_PRODUCT bloqueos / errores: una racha de bloqueos no puede desplazar el último resultado
-    bueno que todavía está dentro del TTL. Además se purga por tiempo todo lo más viejo que la retención."""
+    bueno que todavía está dentro del TTL. Además se purga por tiempo todo lo más viejo que la retención, salvo los
+    verdes acumulados (`kept_greens`: su historial queda acotado por el tope de arriba)."""
     for pid in product_ids:
         rows = s.exec(
             select(MlWebResult.id, MlWebResult.status).where(MlWebResult.product_id == pid)
@@ -416,8 +507,10 @@ def _prune(s: Session, product_ids: set[str], now: datetime) -> None:
                 if row is not None:
                     s.delete(row)
     horizon = now - max(RESULT_RETENTION, ttl() + timedelta(days=7))
+    keep = kept_greens(s)
     for old in s.exec(select(MlWebResult).where(MlWebResult.fetched_at < horizon)).all():  # type: ignore[arg-type]
-        s.delete(old)
+        if old.product_id not in keep:
+            s.delete(old)
     s.commit()
 
 
@@ -451,7 +544,8 @@ def build_queue(limit: int, *, now: datetime | None = None, claimer: str | None 
     pasadas NEXT_VARIANT_AFTER desde su último resultado y sin variante de texto pendiente; el item lleva `"lens": True`.
     Lens solo desplaza el refresco de los sin dato, que repetiría la primera variante y daría lo mismo.
 
-    Un producto sale UNA vez: si salió como rojo (1) no se repite en los otros grupos.
+    Un producto sale UNA vez: si salió como rojo (1) no se repite en los otros grupos. Los verdes acumulados
+    (`kept_greens`) no salen en ningún grupo: su resultado no vence y las búsquedas quedan para los que no tienen dato.
 
     **Cada item lleva UNA sola consulta**: una página de ML por producto por noche como tope. Y solo el id del producto:
     ni costos ni proveedor ni nada interno. Los productos cuyo último snapshot es viejo (ya no se miden) no entran.
@@ -495,6 +589,7 @@ def build_queue(limit: int, *, now: datetime | None = None, claimer: str | None 
                        MarketPriceSnapshot.match_origin == ORIGIN_OFICINA)
             ).all())
         taken_by_others = _claimed_by_others(s, claimer, now, take_stale_oficina)
+        keep = kept_greens(s)
         lens_rows = s.exec(
             select(MlLensResult.product_id, MlLensResult.ran_at, MlLensResult.queries).where(MlLensResult.status == "ok")
         ).all() if with_lens else []
@@ -516,6 +611,9 @@ def build_queue(limit: int, *, now: datetime | None = None, claimer: str | None 
     expiring_rest: list[tuple[Any, ...]] = []
     for pid, ml_status, origin, name, enabled, captured in snaps:
         if not name or captured < still_measured or pid in taken_by_others:
+            continue
+        # Un rojo de la última corrida terminada manda sobre un verde de una corrida que no terminó.
+        if pid in keep and pid not in reds:
             continue
         if min_gap and pid in last_try and last_try[pid] > now - min_gap:
             continue
@@ -755,19 +853,24 @@ class FreshResult:
 
 
 def load_fresh(*, now: datetime | None = None) -> dict[str, FreshResult]:
-    """El último resultado (ok o empty) de cada producto con menos de OFICINA_RESULT_TTL_DAYS. Los
+    """El último resultado (ok o empty) de cada producto con menos de OFICINA_RESULT_TTL_DAYS. Un verde acumulado
+    (`kept_greens`) usa su último resultado `ok`, de cualquier edad (un `empty` posterior no le borra el verde). Los
     candidatos se vuelven a sanear al leerlos: la tabla no es de fiar más que la entrada."""
     now = now or utcnow()
     limit = _max_candidates()
     out: dict[str, FreshResult] = {}
     with Session(engine) as s:
+        current = MlWebResult.fetched_at >= now - ttl()
+        keep = kept_greens(s)
+        if keep:
+            current = or_(current, MlWebResult.product_id.in_(keep))  # type: ignore[attr-defined]
         rows = s.exec(
             select(MlWebResult)
-            .where(MlWebResult.status.in_(RESULT_STATUSES), MlWebResult.fetched_at >= now - ttl())  # type: ignore[attr-defined]
+            .where(MlWebResult.status.in_(RESULT_STATUSES), current)  # type: ignore[attr-defined]
             .order_by(MlWebResult.fetched_at.desc(), MlWebResult.id.desc())  # type: ignore[union-attr]
         ).all()
     for r in rows:
-        if r.product_id in out:
+        if r.product_id in out or (r.product_id in keep and r.status != ST_OK):
             continue
         try:
             raw = json.loads(r.candidates or "[]")
