@@ -236,7 +236,7 @@ export async function compareVision(url: string): Promise<VisionCompare> {
 export interface SnapshotQuery {
   page: number;
   pageSize: number;
-  color?: ColorFilter | null;
+  color?: ColorFilter | "verificado" | null;
   q?: string;
   runId?: number | null;
   // Productos de Vendure: habilitados / deshabilitados / todos.

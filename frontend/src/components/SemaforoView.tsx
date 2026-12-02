@@ -315,7 +315,7 @@ export const REVIEW_REASON: Record<string, string> = {
 
 export default function SemaforoView({ initialReview = null }: { initialReview?: ReviewFilter | null }) {
   const qc = useQueryClient();
-  const [color, setColor] = useState<ColorFilter | null>(null);
+  const [color, setColor] = useState<ColorFilter | "verificado" | null>(null);
   const [page, setPage] = useState(0);
   const [search, setSearch] = useState("");
   const [debounced, setDebounced] = useState("");
@@ -373,7 +373,7 @@ export default function SemaforoView({ initialReview = null }: { initialReview?:
   const allCount = COLOR_ORDER.reduce((acc, c) => acc + (colorCounts[c] ?? 0), 0);
   const lastRun = summaryQ.data?.last_run ?? null;
 
-  function pickColor(c: ColorFilter | null) {
+  function pickColor(c: ColorFilter | "verificado" | null) {
     setColor(c);
     setEstimated(null);          // el color real y el estimado son filtros distintos: no se combinan
     setPage(0);
@@ -472,6 +472,16 @@ export default function SemaforoView({ initialReview = null }: { initialReview?:
       <div className="flex items-center gap-2 flex-wrap">
         <FilterChip active={color === null} onClick={() => pickColor(null)}>
           Todos <span className="num-tabular">{nfmt(allCount)}</span>
+        </FilterChip>
+        <FilterChip
+          active={color === "verificado"}
+          onClick={() => pickColor(color === "verificado" ? null : "verificado")}
+          className="border-success/40 text-success"
+        >
+          <span title="Ya pasaron por el semáforo con dato de ML o de tiendas: verde, amarillo o rojo">✓ Verificados</span>{" "}
+          <span className="num-tabular">
+            {nfmt((colorCounts.verde ?? 0) + (colorCounts.amarillo ?? 0) + (colorCounts.rojo ?? 0))}
+          </span>
         </FilterChip>
         {COLOR_ORDER.map((c) => (
           <FilterChip key={c} active={color === c} onClick={() => pickColor(c)} className={COLOR_META[c].chip}>
@@ -839,6 +849,19 @@ function ColorCell({ s }: { s: PriceMonitorSnapshot }) {
   return <ColorDot color="sin_dato" />;
 }
 
+// «Ya pasó por el semáforo»: tiene color real (verde, amarillo o rojo) y la fecha del dato con que se midió.
+function VerifiedMark({ s }: { s: PriceMonitorSnapshot }) {
+  const real = s.ml_status === "ok" || s.price_basis === "tiendas";
+  if (!real || !["verde", "amarillo", "rojo"].includes(s.color)) return null;
+  const at = s.data_at ?? s.captured_at;
+  const day = at ? new Date(at).toLocaleDateString("es-AR", { day: "2-digit", month: "2-digit" }) : null;
+  return (
+    <span className="block text-[11px] text-success mt-0.5" title="Ya pasó por el semáforo: el color sale de un dato real">
+      ✓ Verificado{day ? ` · dato del ${day}` : ""}
+    </span>
+  );
+}
+
 function SnapshotRow({
   s,
   storeSources,
@@ -871,6 +894,7 @@ function SnapshotRow({
       </td>
       <td className="px-3 py-2 whitespace-nowrap">
         <ColorCell s={s} />
+        <VerifiedMark s={s} />
         <RecalcMark s={s} />
         {s.prev_color && s.prev_color !== s.color && (
           <span className="block text-[11px] text-muted-foreground mt-0.5">antes: {COLOR_META[s.prev_color].label}</span>
