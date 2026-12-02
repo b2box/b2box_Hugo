@@ -509,7 +509,7 @@ class Settings(EnvSettings):
     oficina_result_ttl_days: int = Field(default=7, ge=1, le=90)
     # Verdes acumulados (pricing/oficina_ml.py `kept_greens`): 1 = el resultado que dio VERDE no vence ni se vuelve a
     # buscar mientras siga verde. Runtime.
-    pm_keep_greens: int = 1
+    pm_keep_greens: int = Field(default=1, ge=0, le=1)
     # La Mac de la oficina busca en ML solo con esto en 1. Desde el 20-oct ML la bloquea en la primera
     # búsqueda de la noche: apagada, Hugo le da la cola vacía y no toca ML. Runtime.
     oficina_ml_enabled: int = 0

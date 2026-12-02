@@ -164,3 +164,15 @@ async def test_with_the_setting_off_nothing_is_restored(webw):
     assert oficina_ml.restore_greens() == 0
     await price_monitor.run_price_monitor()
     assert _latest().color == "sin_dato"
+
+
+async def test_a_collision_on_the_unique_index_does_not_sink_the_other_restores(webw):
+    """Una fila empty del mismo producto y el mismo segundo que el dato a rescatar: se saltea, no tira el lote."""
+    await _lost_green(webw)
+    green = min(_all_snaps(), key=lambda s: s.id)
+    seen = green.data_at.replace(microsecond=0)
+    with Session(engine) as s:
+        s.add(MlWebResult(product_id=green.product_id, query="x", fetched_at=seen, received_at=seen,
+                          origin="apify", status="empty", candidates="[]", n_candidates=0))
+        s.commit()
+    assert oficina_ml.restore_greens() == 0

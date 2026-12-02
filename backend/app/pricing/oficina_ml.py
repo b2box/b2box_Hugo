@@ -103,6 +103,7 @@ RESULT_RETENTION = timedelta(days=30)
 # 190 verdes; después se fueron venciendo por TTL). Solo con precio de Apify / la oficina: la API y la web del servidor
 # buscan en cada corrida (congelar su verde les cortaría la búsqueda) y las tiendas se miden cada noche aparte.
 KEEP_GREENS_SINCE = datetime(2026, 11, 14)
+KEEP_GREENS_WINDOW = timedelta(days=60)
 # Origen de un resultado armado con el último snapshot verde (`restore_greens`): no es una búsqueda.
 ORIGIN_RESTORED = "rescate"
 
@@ -166,7 +167,9 @@ def _kept_green_filter():
     medición con precio dio amarillo o rojo (cambió nuestro precio), ya no es un verde acumulado."""
     last_priced = (select(func.max(MarketPriceSnapshot.id))
                    .where(MarketPriceSnapshot.ml_status == "ok",
-                          MarketPriceSnapshot.captured_at >= KEEP_GREENS_SINCE)  # type: ignore[operator]
+                          # Ventana acotada: un verde acumulado se vuelve a medir cada noche, así que 60 días sobran.
+                          MarketPriceSnapshot.captured_at >= max(KEEP_GREENS_SINCE,  # type: ignore[operator]
+                                                                 utcnow() - KEEP_GREENS_WINDOW))
                    .group_by(MarketPriceSnapshot.product_id))
     return and_(MarketPriceSnapshot.id.in_(last_priced),  # type: ignore[union-attr]
                 MarketPriceSnapshot.color == semaforo.VERDE,
@@ -195,11 +198,17 @@ def restore_greens(*, now: datetime | None = None) -> int:
     with Session(engine) as s:
         snaps = s.exec(select(MarketPriceSnapshot).where(_kept_green_filter())).all()
         with_ok = set(s.exec(select(MlWebResult.product_id).where(MlWebResult.status == ST_OK).distinct()).all())
+        pending = {snap.product_id for snap in snaps} - with_ok
+        # Índice único (product_id, fetched_at): una fila empty/blocked del mismo segundo tiraría abajo todo el lote.
+        taken = set(s.exec(select(MlWebResult.product_id, MlWebResult.fetched_at)
+                           .where(MlWebResult.product_id.in_(pending))).all()) if pending else set()  # type: ignore[attr-defined]
         for snap in snaps:
             # Solo si no le queda NINGÚN resultado ok: uno armado nunca puede quedar más nuevo que el dato real.
             if snap.product_id in with_ok:
                 continue
             seen = (snap.data_at or snap.captured_at).replace(microsecond=0)
+            if (snap.product_id, seen) in taken:
+                continue
             cands = sanitize_candidates([_entry_to_wire(m) for m in _json_entries(snap.matched_listings)],
                                         HARD_MAX_CANDIDATES)
             if not cands:
