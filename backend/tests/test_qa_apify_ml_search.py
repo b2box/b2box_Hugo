@@ -146,16 +146,16 @@ async def test_el_resultado_de_apify_saca_el_producto_de_la_cola_de_la_mac(env, 
 
 def _actor_items(query: str, n: int) -> list[dict]:
     """El actor encontró el producto: MLA901 (a $250) con una foto que el CLIP da por igual."""
-    return [_item(query, 0, n, ml_id="MLA901", name="Producto Raro Premium", price=250,
-                  url_item="https://articulo.mercadolibre.com.ar/MLA-901-producto-raro",
-                  thumbnail=PHOTO.format("901-MLA1_012025"), vendor_name="Tienda Uno")]
+    return [_item(query, 0, n, itemId="MLA901", title="Producto Raro Premium", price=250,
+                  listingUrl="https://articulo.mercadolibre.com.ar/MLA-901-producto-raro",
+                  thumbnail=PHOTO.format("901-MLA1_012025"), sellerName="Tienda Uno")]
 
 
 def _apify_on(monkeypatch):
     settings = ams.get_settings()
     monkeypatch.setattr(settings, "apify_token", TOKEN, raising=False)
     monkeypatch.setattr(settings, "apify_meli_search_actor", ACTOR, raising=False)
-    monkeypatch.setattr(settings, "apify_meli_search_build", "1.0.103", raising=False)
+    monkeypatch.setattr(settings, "apify_meli_search_build", "0.0.227", raising=False)
     monkeypatch.setattr(settings, "apify_meli_search_timeout_s", 30, raising=False)
     monkeypatch.setattr(ams, "_POLL_INTERVAL_S", 0.0)
     runtime.set_value("apify_meli_search_enabled", 1)
@@ -211,19 +211,20 @@ def _all_snaps(pid: str) -> list[MarketPriceSnapshot]:
 @pytest.mark.parametrize("over", [
     {"price": 1e308}, {"price": "1e307"}, {"price": 10**400}, {"price": "1e400"}, {"price": "NaN"}, {"price": "-Infinity"},
     {"price": 0.004}, {"price": [100]}, {"price": {"amount": 100}},
-    {"ml_id": None}, {"ml_id": ""}, {"ml_id": ["MLA1"]}, {"ml_id": "MLA" + "9" * 40},
-    {"name": {"es": "x"}}, {"name": ["x"]}, {"name": 123},
+    {"itemId": None}, {"itemId": ""}, {"itemId": ["MLA1"]}, {"itemId": "MLA" + "9" * 40},
+    {"title": {"es": "x"}}, {"title": ["x"]}, {"title": 123},
     {"currency": 32}, {"currency": ["ARS"]},
-    {"url_item": ["https://articulo.mercadolibre.com.ar/MLA-1"]}, {"url_item": "https://articulo.mercadolibre.com.ar@evil.com/x"},
-    {"url_item": "https://" + "a" * 5000 + ".mercadolibre.com.ar/x"},
+    {"listingUrl": ["https://articulo.mercadolibre.com.ar/MLA-1"], "url": ["https://articulo.mercadolibre.com.ar/MLA-1"]},
+    {"listingUrl": "https://articulo.mercadolibre.com.ar@evil.com/x"},
+    {"listingUrl": "https://" + "a" * 5000 + ".mercadolibre.com.ar/x"},
 ])
 def test_mas_salidas_invalidas_se_descartan_sin_romper(over):
     assert ams.to_wire(_item("termo", 1, 1, **over)) is None
 
 
 @pytest.mark.parametrize("over", [
-    {"thumbnail": "https://evil.example.com/a.jpg", "image_item": "https://http2.mlstatic.com/D_1.jpg"},
-    {"thumbnail": None, "image_item": [None, 5, {"u": 1}, "http://http2.mlstatic.com/D_1.jpg"]},
+    {"thumbnail": "https://evil.example.com/a.jpg", "images": "https://http2.mlstatic.com/D_1.jpg"},
+    {"thumbnail": None, "images": [None, 5, {"u": 1}, "http://http2.mlstatic.com/D_1.jpg"]},
     {"thumbnail": "https://http2.mlstatic.com.evil.com/D_1.jpg"},
     {"thumbnail": "data:image/png;base64,AAAA"},
 ])
@@ -233,7 +234,7 @@ def test_foto_que_no_es_de_mlstatic_se_cae_pero_la_publicacion_queda(over):
 
 
 @pytest.mark.parametrize("over", [
-    {"domain_id": {"x": 1}}, {"domain_id": "MLA-<script>"}, {"vendor_name": {"x": 1}, "seller": ["y"]},
+    {"domainId": {"x": 1}}, {"domainId": "MLA-<script>"}, {"sellerName": {"x": 1}},
     {"brand": 12345}, {"brand": None},
 ])
 def test_campos_secundarios_rotos_no_tiran_la_publicacion(over):
@@ -274,25 +275,25 @@ async def test_dataset_que_no_es_lista_es_error_y_el_producto_queda_en_la_cola(e
 
     report = await ams.run_search()
 
-    assert report.errors == 1 and report.usd_imputado == pytest.approx(0.02005)
+    assert report.errors == 1 and report.usd_imputado == pytest.approx(0.015)
     assert [i["product_id"] for i in oficina_ml.build_queue(10)] == pids
     assert _claims() == set()
 
 
 async def test_dataset_se_pide_acotado_y_uno_enorme_no_rompe(env, monkeypatch):
-    """Se piden 40 (`limit`); si el actor manda 5000 igual, el body se corta por tamaño: error, no excepción."""
+    """Se piden 20 (`limit`); si el actor manda 5000 igual, el body se corta por tamaño: error, no excepción."""
     pids = _many(1)
     fake = FakeApify(items_for=lambda q, n: [_item(q, k, n) for k in range(5000)]).install(monkeypatch)
     report = await ams.run_search()
     items_req = next(r for r in fake.requests if r.url.path.endswith("/items"))
-    assert items_req.url.params["limit"] == "40"
-    assert report.errors == 1 and report.usd_imputado == pytest.approx(0.02005)
+    assert items_req.url.params["limit"] == "20"
+    assert report.errors == 1 and report.usd_imputado == pytest.approx(0.015)
     assert [i["product_id"] for i in oficina_ml.build_queue(10)] == pids
 
 
-async def test_dataset_de_60_con_basura_adelante_igual_encuentra_las_validas(env, monkeypatch):
+async def test_dataset_de_20_con_basura_adelante_igual_encuentra_las_validas(env, monkeypatch):
     _many(1)
-    FakeApify(items_for=lambda q, n: [*([None] * 30), *[_item(q, k, n) for k in range(10)]]).install(monkeypatch)
+    FakeApify(items_for=lambda q, n: [*([None] * 10), *[_item(q, k, n) for k in range(10)]]).install(monkeypatch)
     report = await ams.run_search()
     assert report.ok == 1 and report.results == 8
 
@@ -331,7 +332,7 @@ async def test_corrida_failed_imputa_el_peor_caso_y_queda_en_la_cola(env, monkey
     report = await ams.run_search()
 
     assert report.errors == 1 and fake.aborted == []
-    assert report.usd_imputado == pytest.approx(0.02005)
+    assert report.usd_imputado == pytest.approx(0.015)
     (row,) = _rows()
     assert row.status == "error" and "FAILED" in row.reason
     assert [i["product_id"] for i in oficina_ml.build_queue(10)] == pids

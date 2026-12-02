@@ -304,15 +304,15 @@ class Settings(EnvSettings):
     # Prendido y tope diario son runtime (`apify_meli_search_enabled`,
     # `apify_meli_search_daily_max`); el cron es solo env.
     apify_meli_search_actor: str = Field(
-        default="devcake/mercadolibre-scraper",
+        default="sourabhbgp/mercadolibre-scraper",
         description="Actor de búsqueda en ML (usuario/nombre, en lista blanca)",
     )
     apify_meli_search_build: str = Field(
-        default="1.0.103", description="Build fijado del actor (vacío = el default del actor)")
+        default="0.0.227", description="Build fijado del actor (vacío = el default del actor)")
     apify_meli_search_timeout_s: int = Field(
         default=120, ge=30, le=600, description="Techo de cada corrida (una búsqueda); al vencer se aborta")
-    # Corridas en paralelo = productos por lote. Una corrida por producto: la salida del
-    # actor no dice qué consulta trajo cada publicación.
+    # Corridas en paralelo = productos por lote. Una corrida por producto: el actor
+    # recibe una sola consulta por corrida.
     apify_meli_search_concurrency: int = Field(default=4, ge=1, le=10)
     apify_meli_search_cron_utc: str = Field(
         default="30 4 * * *",
@@ -327,7 +327,7 @@ class Settings(EnvSettings):
     # rojos, variantes, Lens). Runtime. 0 = sin tope (el comportamiento de antes).
     apify_meli_search_min_days: int = 15
     # Lo que manda Luis (pricing/luis_intake.py): Google Lens al recibirlo, para compararlo al subirlo a Vendure.
-    # ~USD 0,005 por foto con matches. Prendido y tope diario son runtime.
+    # USD 0,01 por foto buscada. Prendido y tope diario son runtime.
     luis_lens_enabled: int = 1
     luis_lens_daily_max: int = 150
     # Google Lens en el semáforo (app/pricing/ml_lens.py): runtime, admin y auditados.
@@ -861,6 +861,14 @@ class Settings(EnvSettings):
     # Defaults = Qwen3-VL-Plus internacional; MiMo v2.6 Flash es 0.14 / 0.28.
     pm_llm_price_in_per_m: float = 0.20
     pm_llm_price_out_per_m: float = 1.60
+    # Respaldo del juez del semáforo: si el principal contesta 401/402/403 (sin crédito o sin permiso), la MISMA
+    # consulta va a este proveedor en el acto, sin sumar a las fallas que cortan la corrida. Vacío = sin respaldo.
+    # Precios vacíos = los del principal (solo para estimar el costo).
+    pm_llm_fallback_base_url: str = Field(default="", description="Base URL OpenAI-compatible del juez de respaldo")
+    pm_llm_fallback_api_key: str = Field(default="", description="API key del juez de respaldo")
+    pm_llm_fallback_model: str = ""
+    pm_llm_fallback_price_in_per_m: float | None = None
+    pm_llm_fallback_price_out_per_m: float | None = None
     # Campos extra (objeto JSON) que se suman al body de cada llamada. Vacío =
     # el default según el host de PM_LLM_BASE_URL (MiMo y Qwen: pensamiento
     # apagado); "{}" = no mandar nada. Ver market_judge.extra_body.

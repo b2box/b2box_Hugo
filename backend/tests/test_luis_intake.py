@@ -45,59 +45,60 @@ def env(monkeypatch):
 
 
 def _lens_item(*matches: dict) -> list[dict]:
-    return [{"input_index": 0, "matches": list(matches)}]
+    """El dataset de gio21/google-lens-scraper para una foto (el `imageUrl` lo pone el `_drive` falso)."""
+    return [{"visualMatches": list(matches), "visualMatchCount": len(matches)}]
 
 
-def _ml(price: str, currency: str = "ARS", url: str = "https://articulo.mercadolibre.com.ar/MLA-1-termo-_JM",
-        title: str = "Termo acero 1 L") -> dict:
-    return {"source_domain": "Mercado Libre", "price": price, "currency": currency, "url": url, "title": title,
-            "link_is_redirect": False}
+def _ml(n: int = 1) -> dict:
+    """Un match de Lens con el link directo a una publicación de ML Argentina (el precio lo da la API de ML)."""
+    return {"link": f"https://articulo.mercadolibre.com.ar/MLA-{n}-termo-_JM", "title": "Termo", "source": "Mercado Libre",
+            "domain": "articulo.mercadolibre.com.ar"}
 
 
 @pytest.fixture
 def fake_lens(monkeypatch):
+    from app.ingest import meli
+
     calls: list[list[str]] = []
-    state = {"items": _lens_item(_ml("$ 20.000"), _ml("$ 30.000"), _ml("$ 40.000"))}
+    state = {"items": _lens_item(_ml(1), _ml(2), _ml(3)), "asked": [],
+             "prices": {_ml(n)["link"]: cents for n, cents in ((1, 2_000_000), (2, 3_000_000), (3, 4_000_000))}}
 
     async def drive(step, run, urls):  # noqa: ARG001
         calls.append(list(urls))
-        run.usage_usd = 0.005
-        return state["items"]
+        run.usage_usd = 0.01
+        return [dict(item, imageUrl=urls[0]) for item in state["items"]]
 
     async def permission(http, actor, headers):  # noqa: ARG001
         return ams._REQUIRED_PERMISSION
 
+    async def fake_fetch(url):
+        state["asked"].append(url)
+        cents = state["prices"].get(url)
+        return [meli.MeliItem(id="MLA1", title="Termo acero 1 L", price_cents=cents, currency="ARS")] if cents else []
+
     monkeypatch.setattr(ml_lens, "_drive", drive)
     monkeypatch.setattr(ams, "_actor_permission", permission)
+    monkeypatch.setattr(meli, "enabled", lambda: True)
+    monkeypatch.setattr(meli, "fetch_from_url", fake_fetch)
     return calls, state
 
 
-# ── Precios y matches ────────────────────────────────────────────────────────
+# ── Links de ML que trae Lens ────────────────────────────────────────────────
 
-@pytest.mark.parametrize("price, currency, cents", [
-    ("$ 12.999", "ARS", 1_299_900),
-    ("$12.999,50", "ARS", 1_299_950),
-    ("ARS 1.250.000", "", 125_000_000),
-    ("$ 15,99", "ARS", 1_599),
-    ("US$ 20", "USD", None),
-    ("", "ARS", None),
-    ("consultar", "ARS", None),
-])
-def test_parse_price_cents(price, currency, cents):
-    assert luis_intake.parse_price_cents(price, currency) == cents
-
-
-def test_solo_quedan_publicaciones_de_ml_argentina_con_precio():
-    out = luis_intake.ml_matches([
-        _ml("$ 20.000"),
-        _ml("$ 900", currency="MXN", url="https://articulo.mercadolibre.com.mx/MLM-1"),
-        _ml("$ 900", currency="", url="https://articulo.mercadolibre.com.mx/MLM-2"),   # "$" sin AR: no
-        {"source_domain": "Amazon", "price": "$ 10", "currency": "ARS", "url": "https://amazon.com/x", "title": "x"},
-        _ml("sin precio"),
-        _ml("$ 25.000", url="https://www.google.com/goto?u=x", title="<b>Termo</b>") | {"link_is_redirect": True},
+@pytest.mark.asyncio
+async def test_solo_se_le_pide_precio_a_ml_de_links_https_de_ml_argentina(fake_lens):
+    _, state = fake_lens
+    out = await luis_intake.ml_prices([
+        _ml(1),
+        {"link": "https://articulo.mercadolibre.com.mx/MLM-1-termo-_JM"},          # otro país: no
+        {"link": "https://www.google.com/goto?url=x"},                              # redirección: no se abre
+        {"link": "http://articulo.mercadolibre.com.ar/MLA-2-termo-_JM"},           # http: no
+        {"link": "https://u@articulo.mercadolibre.com.ar/MLA-3-termo-_JM"},        # userinfo: no
+        {"link": "https://bol.com/x"},
+        _ml(1),                                                                     # repetido: una vez
     ])
-    assert [m["price_cents"] for m in out] == [2_000_000, 2_500_000]
-    assert out[0]["url"].startswith("https://articulo.mercadolibre.com.ar/") and out[1]["url"] is None
+    assert state["asked"] == [_ml(1)["link"]]
+    assert out == [{"title": "Termo acero 1 L", "price_cents": 2_000_000, "url": _ml(1)["link"]}]
 
 
 # ── Al recibirlo de Luis ─────────────────────────────────────────────────────
@@ -345,42 +346,24 @@ async def test_sync_recompara_cuando_lens_termina_despues_de_la_subida(fake_lens
 
 # ── Precio de ML desde el link de Lens ───────────────────────────────────────
 
-GOTO = "https://www.google.com/goto?url=CAESabc"
 ML_LINK = "https://articulo.mercadolibre.com.ar/MLA-835540788-transportadora-bolso-_JM"
 
 
 @pytest.fixture
-def ml_api(monkeypatch):
-    from app.ingest import meli
-
-    asked: list[str] = []
-
-    class FakeResolver:
-        def __init__(self, http):  # noqa: ARG002
-            pass
-
-        async def resolve(self, url):
-            return ML_LINK if url == GOTO else None
-
-    async def fake_fetch(url):
-        asked.append(url)
-        return [meli.MeliItem(id="MLA835540788", title="Transportadora Bolso", price_cents=5_322_760, currency="ARS")]
-
-    monkeypatch.setattr(ml_lens, "_Resolver", FakeResolver)
-    monkeypatch.setattr(meli, "enabled", lambda: True)
-    monkeypatch.setattr(meli, "fetch_from_url", fake_fetch)
-    return asked
+def ml_api(fake_lens):
+    _, state = fake_lens
+    state["prices"][ML_LINK] = 5_322_760
+    return state["asked"]
 
 
 def _ml_without_price() -> dict:
-    return {"source_domain": "Mercado", "title": "Libre", "price": "", "currency": "", "link_is_redirect": True,
-            "url": GOTO, "page_url": GOTO}
+    return {"link": ML_LINK, "title": "Transportadora Bolso", "source": "Mercado Libre"}
 
 
 @pytest.mark.asyncio
 async def test_lens_sin_precio_entra_al_link_de_ml_y_toma_el_precio_de_la_api(fake_lens, ml_api):
     _, state = fake_lens
-    state["items"] = _lens_item(_ml_without_price(), {"source_domain": "Bol", "url": "https://bol.com/x"})
+    state["items"] = _lens_item(_ml_without_price(), {"link": "https://bol.com/x", "source": "Bol"})
     intake_id = luis_intake.record(SOURCE_URL, "Transportadora", [PHOTO])
     assert await luis_intake.lens_one(intake_id) == luis_intake.LENS_OK
     assert ml_api == [ML_LINK]
@@ -406,7 +389,7 @@ async def test_una_fila_que_quedo_sin_ml_con_la_version_vieja_se_relensea_una_ve
 @pytest.mark.asyncio
 async def test_sin_ml_con_la_foto_de_1688_se_relensea_una_vez_con_la_de_vendure(fake_lens, ml_api):
     calls, state = fake_lens
-    state["items"] = _lens_item({"source_domain": "Bol", "url": "https://bol.com/x"})
+    state["items"] = _lens_item({"link": "https://bol.com/x", "source": "Bol"})
     intake_id = luis_intake.record(SOURCE_URL, "Transportadora", [PHOTO])
     assert await luis_intake.lens_one(intake_id) == luis_intake.LENS_EMPTY
     assert luis_intake.backfill_from_audit() == []                       # sin foto de Vendure: no se repite

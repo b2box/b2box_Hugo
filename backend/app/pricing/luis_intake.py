@@ -4,7 +4,7 @@ Flujo (pestaña "Subidos a Vendure" del dashboard):
 
   1. Luis pide `POST /verify` con `dedup_only` y Hugo dice que NO está en el catálogo: `record()` guarda una fila por
      oferta de 1688 (`LuisIntake`, clave = offer id del link) y `lens_soon()` pasa la foto por Google Lens en segundo
-     plano (actor `s-r/google-lens`, ~USD 0,005 por foto con matches). De Lens se guardan las publicaciones de Mercado
+     plano (actor `gio21/google-lens-scraper`, USD 0,01 por foto buscada). De Lens se guardan las publicaciones de Mercado
      Libre Argentina con su precio en ARS: título, precio, link y dominio.
   2. Paco lo sube a Vendure y Vendure le avisa a Hugo (`POST /api/vendure/events`): `compare_products()` lee el producto,
      lo reconoce por el `supplierLink` (mismo offer id de 1688) y compara NUESTRO precio contra la mediana de esas
@@ -38,7 +38,7 @@ from app.db.models import AuditLog, LuisIntake
 from app.db.session import engine
 from app.estimate.otapi_item import offer_id_from_url
 from app.ingest import meli
-from app.ingest.apify_1688 import _json, _request_bounded, _Run, allowed_image_url
+from app.ingest.apify_1688 import _Run, allowed_image_url
 from app.pricing import apify_ml_search as ams
 from app.pricing import daily_budget, ml_lens, price_monitor, price_review, semaforo
 from app.pricing.market_ml_web import clean_line
@@ -51,10 +51,7 @@ LENS_PENDING, LENS_OK, LENS_EMPTY, LENS_ERROR, LENS_OFF = "pendiente", "ok", "si
 WAITING = "esperando_subida"
 COMPARED = "comparado"
 NO_PRICE = "sin_precio"
-MAX_MATCHES_KEPT = 10
 _RUN_TIMEOUT_S = 240.0
-# "$ 12.999" · "ARS 12.999,50" · "$12,999.00": dígitos con separadores; el último separador con 1-2 dígitos es decimal.
-_PRICE_RE = re.compile(r"\d[\d.,\s]*")
 _ML_AR_HOSTS = ("mercadolibre.com.ar",)
 # Unión con Vendure por la búsqueda de Paco: cuántos días se sigue buscando, cada cuánto se vuelve a preguntar por una
 # fila y cuántas búsquedas se leen por aviso (cada ficha de Paco es un JSON que puede pesar MBs).
@@ -62,7 +59,7 @@ PACO_LOOKBACK_DAYS = 21
 PACO_RECHECK = timedelta(minutes=10)
 PACO_MAX_PER_EVENT = 60
 PACO_STATUS_TIMEOUT_S = 60.0                           # la ficha de Paco puede pesar MBs y Paco puede estar ocupado
-# Lens no trae el precio de ML: se abre el link (goto de Google) y el precio sale de la API de ML. Versión 2 = con ese
+# Lens no trae el precio de ML: el precio del link de ML sale de la API de ML. Versión 2 = con ese
 # paso; las filas que quedaron «sin ML» con la versión 1 se vuelven a lensear una vez.
 LENS_VERSION = 2
 MAX_ML_LINKS = 5
@@ -184,9 +181,8 @@ async def lens_one(intake_id: int) -> str:
                 await ams._abort(http, run, headers)
             items = None
         usd = max(run.usage_usd, ml_lens._USD_PER_PHOTO)
-        item = ml_lens._by_input_index(items, 1).get(0) if items is not None else None
-        raw = ml_lens._matches(item)
-        matches = ml_matches(raw) or await ml_prices(http, raw)
+        item = ml_lens._by_image(items, [image]).get(0) if items is not None else None
+        matches = await ml_prices(ml_lens._matches(item))
     if items is None:
         _set_lens(intake_id, LENS_ERROR, [], usd, image)
         return LENS_ERROR
@@ -202,18 +198,15 @@ def _old_empty(row: LuisIntake) -> bool:
     return (row.lens_version or 1) < LENS_VERSION or bool(row.vendure_image_url and row.lens_image != row.vendure_image_url)
 
 
-async def ml_prices(http: Any, raw_matches: list) -> list[dict[str, Any]]:
-    """Las publicaciones de ML Argentina que encontró Lens, con su precio: el goto de Google se abre sin seguirlo
-    (ml_lens._Resolver: solo a www.google.com/goto, el destino tiene que ser ML) y el precio sale de la API oficial de
-    ML (meli.fetch_from_url; si la publicación está bloqueada, el de su ficha de catálogo)."""
-    gotos = ml_lens._ml_gotos(raw_matches)
-    if not gotos or not meli.enabled():
+async def ml_prices(raw_matches: list) -> list[dict[str, Any]]:
+    """Las publicaciones de ML Argentina que encontró Lens (el actor da el link directo; solo https de la lista de ML),
+    con su precio de la API oficial de ML (meli.fetch_from_url; si la publicación está bloqueada, el de su ficha de
+    catálogo)."""
+    if not meli.enabled():
         return []
-    resolver = ml_lens._Resolver(http)
-    targets = await asyncio.gather(*(resolver.resolve(url) for _, url in gotos))
     links: list[str] = []
-    for link in targets:
-        if isinstance(link, str) and _ml_host(link) and link not in links:
+    for _, link in ml_lens._ml_links(raw_matches):
+        if _ml_host(link) and link not in links:
             links.append(link)
     out: list[dict[str, Any]] = []
     for link in links[:MAX_ML_LINKS]:
@@ -234,54 +227,6 @@ class _HttpOnly:
 
     def __init__(self, http: Any, headers: dict) -> None:
         self.http, self.headers = http, headers
-
-
-def parse_price_cents(price: object, currency: object) -> int | None:
-    """Precio de un match de Lens en centavos de ARS, o None (otra moneda, vacío o raro)."""
-    cur = currency.strip().upper() if isinstance(currency, str) else ""
-    if cur not in ("", "ARS", "$"):
-        return None
-    if not isinstance(price, str) or len(price) > 40:
-        return None
-    m = _PRICE_RE.search(price)
-    if not m:
-        return None
-    raw = m.group(0).replace(" ", "").strip(".,")
-    last = max(raw.rfind(","), raw.rfind("."))
-    if last != -1 and 1 <= len(raw) - last - 1 <= 2:
-        whole, dec = raw[:last], raw[last + 1:]
-    else:
-        whole, dec = raw, ""
-    whole = whole.replace(".", "").replace(",", "")
-    if not whole.isdigit():
-        return None
-    value = int(whole) * 100 + (int(dec.ljust(2, "0")) if dec else 0)
-    return value if 0 < value < 10**12 else None
-
-
-def ml_matches(matches: list) -> list[dict[str, Any]]:
-    """Las publicaciones de Mercado Libre Argentina con precio en ARS, saneadas (lo demás se descarta)."""
-    out: list[dict[str, Any]] = []
-    for m in matches:
-        if not isinstance(m, dict):
-            continue
-        link = m.get("url") if not m.get("link_is_redirect") else None
-        host = _ml_host(link)
-        domain = m.get("source_domain") if isinstance(m.get("source_domain"), str) else ""
-        if host is None and not domain.lower().startswith("mercado"):
-            continue
-        cur = m.get("currency").strip().upper() if isinstance(m.get("currency"), str) else ""
-        # Sin moneda explícita solo vale si el link es de ML Argentina ("$" también es el peso mexicano).
-        if cur != "ARS" and host is None:
-            continue
-        cents = parse_price_cents(m.get("price"), m.get("currency"))
-        if cents is None:
-            continue
-        out.append({"title": clean_line(str(m.get("title") or ""), 200), "price_cents": cents,
-                    "url": link if host else None})
-        if len(out) >= MAX_MATCHES_KEPT:
-            break
-    return out
 
 
 def _ml_host(url: object) -> str | None:

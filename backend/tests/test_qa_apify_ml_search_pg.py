@@ -146,7 +146,7 @@ async def test_una_corrida_entera_en_postgres(pg, monkeypatch):
     settings = ams.get_settings()
     monkeypatch.setattr(settings, "apify_token", TOKEN, raising=False)
     monkeypatch.setattr(settings, "apify_meli_search_actor", ACTOR, raising=False)
-    monkeypatch.setattr(settings, "apify_meli_search_build", "1.0.103", raising=False)
+    monkeypatch.setattr(settings, "apify_meli_search_build", "0.0.227", raising=False)
     monkeypatch.setattr(settings, "apify_meli_search_timeout_s", 30, raising=False)
     monkeypatch.setattr(settings, "apify_meli_search_concurrency", 4, raising=False)
     monkeypatch.setattr(ams, "_POLL_INTERVAL_S", 0.0)

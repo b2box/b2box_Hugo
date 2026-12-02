@@ -244,17 +244,19 @@ def _default_extra_body(host: str) -> dict[str, Any]:
     return {}
 
 
-def extra_body() -> dict[str, Any]:
-    """Campos extra del body según el proveedor (hoy: apagar el pensamiento).
+def extra_body(host: str | None = None) -> dict[str, Any]:
+    """Campos extra del body según el proveedor (hoy: apagar el pensamiento). `host` = el del proveedor al que se
+    pregunta (None = el de PM_LLM_BASE_URL).
 
     `PM_LLM_EXTRA_BODY` (objeto JSON) reemplaza al default entero; "{}" no
     manda nada. Si no es un objeto JSON válido se avisa una vez y se usa el
     default. Solo pasan las claves de `_ALLOWED_BODY_KEYS`; de cada clave
     descartada se avisa una vez (el nombre, nunca el valor).
     """
+    host = _base_host() if host is None else host
     raw = (get_settings().pm_llm_extra_body or "").strip()
     if not raw:
-        return _default_extra_body(_base_host())
+        return _default_extra_body(host)
     try:
         parsed = json.loads(raw)
     except ValueError:
@@ -262,7 +264,7 @@ def extra_body() -> dict[str, Any]:
     if not isinstance(parsed, dict):
         _warn_once("extra_body_invalid",
                    "PM_LLM_EXTRA_BODY no es un objeto JSON válido: se ignora y va el default del proveedor")
-        return _default_extra_body(_base_host())
+        return _default_extra_body(host)
     for key in parsed:
         if key not in _ALLOWED_BODY_KEYS:
             _warn_once(f"extra_body_key:{key[:40]}",
@@ -500,17 +502,54 @@ async def _inline_photos(
     return inline
 
 
-def make_client():
+def make_client(*, fallback: bool = False):
     """Cliente OpenAI-compatible. Uno por corrida (el llamador lo cierra) y SIN
     reintentos del SDK: cada intento sería una llamada facturada que el tope
-    diario no vería, y el timeout efectivo se multiplicaría."""
+    diario no vería, y el timeout efectivo se multiplicaría. `fallback` = el del
+    proveedor de respaldo (PM_LLM_FALLBACK_*)."""
     from openai import AsyncOpenAI  # ya es dependencia (vision_rerank)
 
     s = get_settings()
-    return AsyncOpenAI(
-        base_url=s.pm_llm_base_url, api_key=s.pm_llm_api_key, timeout=s.pm_llm_timeout_s,
-        max_retries=0,
-    )
+    base_url, api_key = ((s.pm_llm_fallback_base_url, s.pm_llm_fallback_api_key) if fallback
+                         else (s.pm_llm_base_url, s.pm_llm_api_key))
+    return AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=s.pm_llm_timeout_s, max_retries=0)
+
+
+# Sin crédito (402) o sin permiso (401/403): el principal no va a contestar otra cosa, la consulta va al respaldo en el
+# acto y no cuenta como falla del juez.
+_GIVE_WAY_STATUS = frozenset({401, 402, 403})
+
+
+def fallback_host() -> str | None:
+    """El host del juez de respaldo si está completo (base https, key y modelo); None = sin respaldo."""
+    s = get_settings()
+    base = s.pm_llm_fallback_base_url.strip()
+    if not (base and s.pm_llm_fallback_api_key.strip() and s.pm_llm_fallback_model.strip()):
+        return None
+    try:
+        parts = urlsplit(base)
+    except ValueError:
+        parts = None
+    if parts is None or parts.scheme.lower() != "https" or not parts.hostname:
+        _warn_once("fallback_insecure", "PM_LLM_FALLBACK_BASE_URL no es una URL https: el juez de respaldo queda apagado")
+        return None
+    return parts.hostname.lower()
+
+
+async def _ask_fallback(request: dict[str, Any], host: str) -> Any:
+    """La misma consulta (mismos mensajes y fotos) al proveedor de respaldo, con su modelo y su extra_body."""
+    # shortcut: cada producto le pregunta primero al principal (un 402 no se cobra); si molesta, recordarlo por corrida.
+    fb_request = {k: v for k, v in request.items() if k != "extra_body"}
+    fb_request["model"] = get_settings().pm_llm_fallback_model.strip()
+    body = extra_body(host)
+    if body:
+        fb_request["extra_body"] = body
+    client = make_client(fallback=True)
+    try:
+        return await create_with_retry(client, fb_request, _RETRY_429_DELAYS_S, label="semáforo (respaldo)",
+                                       retry_after_max_s=_RETRY_AFTER_MAX_S)
+    finally:
+        await client.close()
 
 
 def error_summary(exc: Exception) -> str:
@@ -611,9 +650,23 @@ async def judge(
     body = extra_body()
     if body:
         request["extra_body"] = body
+    host, model = _base_host(), s.pm_llm_model
+    price_in, price_out = s.pm_llm_price_in_per_m, s.pm_llm_price_out_per_m
     try:
-        response = await create_with_retry(client, request, _RETRY_429_DELAYS_S, label="semáforo",
-                                           retry_after_max_s=_RETRY_AFTER_MAX_S)
+        try:
+            response = await create_with_retry(client, request, _RETRY_429_DELAYS_S, label="semáforo",
+                                               retry_after_max_s=_RETRY_AFTER_MAX_S)
+        except Exception as exc:  # noqa: BLE001
+            fb_host = fallback_host() if getattr(exc, "status_code", None) in _GIVE_WAY_STATUS else None
+            if fb_host is None:
+                raise
+            log.warning("Juez LLM: el principal contestó %s, la consulta va al respaldo", error_summary(exc))
+            response = await _ask_fallback(request, fb_host)
+            host, model = fb_host, s.pm_llm_fallback_model.strip()
+            if s.pm_llm_fallback_price_in_per_m is not None:
+                price_in = s.pm_llm_fallback_price_in_per_m
+            if s.pm_llm_fallback_price_out_per_m is not None:
+                price_out = s.pm_llm_fallback_price_out_per_m
     except Exception as exc:  # noqa: BLE001  (timeout, 4xx/5xx, red, 429 tras los reintentos)
         summary = error_summary(exc)
         # El log (no la DB) sigue diciendo el mensaje de un timeout o de la red.
@@ -632,11 +685,11 @@ async def judge(
     out_tok = int(getattr(usage, "completion_tokens", 0) or 0)
     result = JudgeResult(
         input_tokens=in_tok, output_tokens=out_tok,
-        cost_usd=estimate_cost(in_tok, out_tok, s.pm_llm_price_in_per_m, s.pm_llm_price_out_per_m),
-        model=s.pm_llm_model, raw=text[:2000],
+        cost_usd=estimate_cost(in_tok, out_tok, price_in, price_out),
+        model=model, raw=text[:2000],
     )
     from app import llm_usage   # lazy: el registro usa la base
-    await llm_usage.record_async(provider=llm_usage.provider_of_base_url(_base_host()), model=s.pm_llm_model,
+    await llm_usage.record_async(provider=llm_usage.provider_of_base_url(host), model=model,
                                  purpose="semaforo_juez", input_tokens=in_tok, output_tokens=out_tok,
                                  cost_usd=result.cost_usd)
     reasoning = _reasoning_tokens(usage)

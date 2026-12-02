@@ -3,8 +3,8 @@
 Por qué existe: desde el servidor ML contesta la búsqueda con captcha, y desde el
 09-oct la hacía la Mac de la oficina (pricing/oficina_ml.py). Desde el 20-oct ML
 bloquea también a la oficina en la primera búsqueda de la noche. El actor
-`devcake/mercadolibre-scraper` busca con proxies de Apify y devuelve las
-publicaciones del listado.
+`sourabhbgp/mercadolibre-scraper` (modo `search`, el mismo que usa TrendRadar) busca con proxies de Apify y
+devuelve las publicaciones del listado.
 
 Qué hace el job (scheduler/jobs.py, de madrugada y antes del semáforo):
 
@@ -18,16 +18,13 @@ Qué hace el job (scheduler/jobs.py, de madrugada y antes del semáforo):
      finito > 0, foto de mlstatic) y guarda por `oficina_ml.ingest` con origen
      `apify`: misma tabla, mismo saneo, misma forma. El semáforo no distingue.
 
-UNA corrida por producto, a propósito: el actor acepta varias consultas por
-corrida pero sus publicaciones no dicen qué consulta las trajo, salen mezcladas
-(páginas en paralelo) y una publicación que aparece en dos consultas se devuelve
-una sola vez. Agrupar consultas atribuiría publicaciones al producto equivocado.
-El costo extra es el arranque (USD 0,00005 por corrida).
+UNA corrida por producto: el actor recibe una sola consulta por corrida
+(`searchQuery`), así cada publicación queda atribuida al producto que la buscó.
 
-Gasto: el actor cobra USD 0,001 por publicación con un mínimo de 20 por consulta
-(~USD 0,02 por búsqueda). Cada corrida lleva `maxTotalChargeUsd` como techo y se
-imputa para arriba (lo que diga Apify o 20 publicaciones, lo que sea más).
-Una corrida que no termina a tiempo se aborta.
+Gasto: el actor cobra USD 0,001 por fila de búsqueda + USD 0,005 por arranque
+(~USD 0,015 por búsqueda de 10 filas). Cada corrida lleva `maxTotalChargeUsd` como
+techo y se imputa para arriba (lo que diga Apify o lo que trajo el dataset, lo que
+sea más). Una corrida que no termina a tiempo se aborta.
 
 Seguridad: el token viaja solo en el header Authorization y nunca se loguea. Lo que
 vuelve es texto de terceros: se valida acá y `ingest` lo vuelve a sanear.
@@ -75,16 +72,17 @@ COUNTER_KEY = "_meta:apify_meli_search_today"
 ORIGIN_APIFY = "apify"
 JOB_ID = "apify_ml_search"
 # Actores cuyo formato de salida conoce `to_wire`. Uno nuevo entra por PR.
-_ACTOR_ALLOWLIST = frozenset({"devcake/mercadolibre-scraper"})
+_ACTOR_ALLOWLIST = frozenset({"sourabhbgp/mercadolibre-scraper"})
 _BUILD_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
-# El mínimo que acepta el actor por consulta. Se guardan las primeras `pm_ml_web_max_results` (8).
-_MAX_ITEMS = 20
-_USD_PER_RESULT = 0.001
-_USD_PER_START = 0.00005
+# Filas por consulta (cada una se cobra). Se guardan las primeras `pm_ml_web_max_results` (8): el resto es margen para
+# las que no pasan la validación.
+_MAX_ITEMS = 10
+_USD_PER_RESULT = 0.001             # evento `search-result` (plan pago de Apify; en el gratis es 0,002: lo dice usage_usd)
+_USD_PER_START = 0.005              # evento `search-start`, una vez por corrida
 # Lo que se imputa por corrida cuando no se sabe cuánto trajo (falló, se abortó):
 # el gasto se estima para arriba, nunca para abajo.
 _WORST_USD_PER_RUN = _MAX_ITEMS * _USD_PER_RESULT + _USD_PER_START
-# Techo de cobro por corrida que respeta Apify: 20 publicaciones son USD 0,02; el
+# Techo de cobro por corrida que respeta Apify: 10 filas + arranque son USD 0,015; el
 # margen es para que un cambio de precio del actor se note acá y no en la factura.
 _MAX_CHARGE_USD = 0.03
 _ACTOR_MEMORY_MB = 512
@@ -118,11 +116,10 @@ _REQUIRED_PERMISSION = "LIMITED_PERMISSIONS"
 # Una corrida que informa más que esto se avisa: el techo de cobro no se respetó o el precio del actor cambió.
 _OVERCHARGE_USD = 2 * _MAX_CHARGE_USD
 _AR_HOST = "mercadolibre.com.ar"
-# "+100 vendidos", "+5 mil vendidos", "1.234 vendidos". Otra forma (o en otro idioma) → sin dato, no se adivina.
-_SOLD_RE = re.compile(r"^\+?\s*(\d{1,3}(?:\.\d{3})*|\d{1,9})\s*(mil)?\s+vendid[oa]s?$", re.ASCII | re.IGNORECASE)
 _CURRENCY_RE = re.compile(r"^[A-Z]{3}$", re.ASCII)
 _DOMAIN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,60}$", re.ASCII)
 _CATALOG_IN_PATH = re.compile(r"/p/(MLA\d{1,20})(?:[/?#]|$)", re.ASCII)
+_CATALOG_ID_RE = re.compile(r"MLA\d{1,20}", re.ASCII)
 
 # Una corrida a la vez en este proceso (cron + un disparo a mano). Entre procesos
 # lo cubren el líder del scheduler, el cupo atómico y las reservas de la cola.
@@ -173,8 +170,9 @@ def disabled_reason() -> str | None:
 
 
 def _actor_input(query: str) -> dict[str, Any]:
-    return {"queries": [query], "country": "AR", "maxItems": _MAX_ITEMS,
-            "enrichDetailPage": False, "sort": "relevance", "condition": "new"}
+    # Sin `scrapeProductDetails`: la página de cada publicación es un evento aparte y no hace falta para el semáforo.
+    return {"mode": "search", "country": "AR", "searchQuery": query, "maxItems": _MAX_ITEMS,
+            "scrapeProductDetails": False, "sortBy": "relevance", "condition": "new"}
 
 
 def _start_url(actor: str, build: str, timeout_s: int) -> str:
@@ -192,7 +190,8 @@ def _start_url(actor: str, build: str, timeout_s: int) -> str:
 def _ar_permalink(item: dict) -> str | None:
     """El link de la publicación si es https de mercadolibre.com.ar (o subdominio); None si no lo es.
     Un click-tracker de publicidad (también .com.ar) se cambia por el link canónico del id."""
-    for key in ("url_item", "permalink"):
+    # `listingUrl` es la publicación (la de catálogo con el filtro del ítem); `url` puede ser la ficha de catálogo.
+    for key in ("listingUrl", "url"):
         raw = item.get(key)
         if not isinstance(raw, str) or not raw.strip():
             continue
@@ -216,15 +215,10 @@ def _price_cents(value: object) -> int | None:
 
 
 def _sold_quantity(value: object) -> int | None:
-    """`sold_quantity_text` del actor ("+100 vendidos", "+5 mil vendidos") → 100, 5000. Lo que no tenga esa
-    forma exacta queda sin dato."""
-    if not isinstance(value, str) or len(value) > 40:
+    """`soldQuantity` del actor: el piso que muestra la tarjeta ("+5 mil vendidos" llega como 5000). Otra cosa → sin dato."""
+    if isinstance(value, bool) or not isinstance(value, int):
         return None
-    m = _SOLD_RE.fullmatch(value.strip())
-    if m is None:
-        return None
-    number = int(m.group(1).replace(".", "")) * (1000 if m.group(2) else 1)
-    return number if number <= 10**9 else None
+    return value if 0 <= value <= 10**9 else None
 
 
 def to_wire(item: object) -> dict[str, Any] | None:
@@ -232,8 +226,8 @@ def to_wire(item: object) -> dict[str, Any] | None:
     o None si no pasa: id de ML, título, precio finito > 0 con moneda, link de mercadolibre.com.ar."""
     if not isinstance(item, dict):
         return None
-    ref = item.get("ml_id")
-    name = clean_line(item.get("name"), 200)
+    ref = item.get("itemId")
+    name = clean_line(item.get("title"), 200)
     if not valid_ref(ref) or not name:
         return None
     price = _price_cents(item.get("price"))
@@ -245,17 +239,18 @@ def to_wire(item: object) -> dict[str, Any] | None:
     if permalink is None:
         return None
     permalink = permalink or canonical_permalink(ref)
-    images = item.get("image_item") if isinstance(item.get("image_item"), list) else []
+    images = item.get("images") if isinstance(item.get("images"), list) else []
     image = next((u for u in (safe_image_url(x) for x in [item.get("thumbnail"), *images[:3]]) if u), None)
-    domain = item.get("domain_id")
+    domain = item.get("domainId")
+    catalog_id = item.get("catalogProductId")
     catalog = _CATALOG_IN_PATH.search(permalink)
-    seller = item.get("vendor_name") if isinstance(item.get("vendor_name"), str) else item.get("seller")
     return {
         "id": ref, "name": name, "image_urls": [image] if image else [], "permalink": permalink,
         "domain_id": domain if isinstance(domain, str) and _DOMAIN_ID_RE.fullmatch(domain) else "",
         "price_cents": price, "currency": currency, "brand": clean_line(item.get("brand"), 40),
-        "seller": clean_line(seller, 60), "sold_quantity": _sold_quantity(item.get("sold_quantity_text")),
-        "catalog_id": catalog.group(1) if catalog else "",
+        "seller": clean_line(item.get("sellerName"), 60), "sold_quantity": _sold_quantity(item.get("soldQuantity")),
+        "catalog_id": catalog_id if isinstance(catalog_id, str) and _CATALOG_ID_RE.fullmatch(catalog_id)
+        else (catalog.group(1) if catalog else ""),
     }
 
 
@@ -462,19 +457,43 @@ async def _notify_stop(report: RunReport, trigger: str) -> None:
         log.warning("Apify ML: no se pudo avisar que la corrida se frenó (%s)", type(exc).__name__)
 
 
+# Por qué no se pudo leer el actor, según el HTTP de `GET /acts/{actor}`.
+_READ_ACTOR_REASON = {
+    401: "token inválido",
+    403: "el token no puede leer el actor (¿token con alcance limitado que no lo incluye?)",
+    404: "el actor no existe o el token no lo ve",
+    429: "Apify limitó los requests",
+}
+
+
 async def _actor_permission(http: httpx.AsyncClient, actor: str, headers: dict) -> str:
-    """El nivel de permisos con que corre el actor (`actorPermissionLevel`), o "" si no se pudo saber."""
+    """El nivel de permisos con que corre el actor (`actorPermissionLevel`) o, si no se pudo saber, "?" + por qué
+    (ver `permission_refusal`)."""
     try:
         status, body = await asyncio.wait_for(
             _request_bounded(http, "GET", f"{API_BASE}/acts/{quote(actor.replace('/', '~'), safe='~')}", headers),
             timeout=_ABORT_WAIT_S + 10.0)
     except Exception as exc:  # noqa: BLE001
         log.warning("Apify ML: no se pudo leer el actor (%s)", type(exc).__name__)
-        return ""
-    data = _json(body) if status in (200, 201) else None
+        return f"?error de red al leer el actor ({type(exc).__name__})"
+    if status not in (200, 201):
+        log.warning("Apify ML: HTTP %s al leer el actor", status)
+        return f"?HTTP {status} al leer el actor ({_READ_ACTOR_REASON.get(status, 'error de Apify')})"
+    data = _json(body)
     data = data.get("data") if isinstance(data, dict) else None
     level = data.get("actorPermissionLevel") if isinstance(data, dict) else None
-    return level if isinstance(level, str) and len(level) <= 40 else ""
+    if not isinstance(level, str) or not level or len(level) > 40:
+        return "?Apify no informó el nivel de permisos del actor"
+    return level
+
+
+def permission_refusal(level: str) -> str | None:
+    """None si el actor corre con permisos limitados; si no, por qué no se corre (para el audit y el aviso)."""
+    if level == _REQUIRED_PERMISSION:
+        return None
+    if level.startswith("?") or not level:
+        return f"no se pudo confirmar que el actor corra con permisos limitados: {level[1:] or 'sin dato'}"
+    return f"el actor corre con permisos {level}, se exige {_REQUIRED_PERMISSION}"
 
 
 def min_gap() -> timedelta | None:
@@ -503,11 +522,9 @@ async def _run(report: RunReport, started: float) -> None:
     fail_streak = 0
     try:
         # Primero el actor de ML: si la búsqueda no va a correr, Lens tampoco gasta.
-        level = await _actor_permission(http, actor, headers)
-        if level != _REQUIRED_PERMISSION:
-            report.status, report.fatal = "stopped", True
-            report.reason = (f"el actor corre con permisos {level}, se exige {_REQUIRED_PERMISSION}" if level
-                             else "no se pudo confirmar que el actor corra con permisos limitados")
+        refusal = permission_refusal(await _actor_permission(http, actor, headers))
+        if refusal:
+            report.status, report.fatal, report.reason = "stopped", True, refusal
             return
         # Google Lens (si está prendido) deja consultas nuevas que la cola ofrece esta misma noche. Nunca frena lo de abajo.
         lens = await ml_lens.run_step(http, headers)
