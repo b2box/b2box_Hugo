@@ -513,3 +513,22 @@ async def test_not_on_ml_has_its_own_daily_cap(fake, ai):
         w.set_setting("pm_gate_sin_dato", 0)
         w.set_setting("pm_gate_sin_dato_daily_max", 20)
     assert counts == {"catalogo_activado": 1, "catalogo_tope": 1} and fake.writes() == [True]
+
+
+def test_apify_search_run_now_is_admin_only_and_runs_the_night_job(fake, monkeypatch):
+    from app.scheduler import jobs
+
+    calls: list[str] = []
+
+    async def fake_job(trigger: str = "cron") -> dict:
+        calls.append(trigger)
+        return {"status": "ok"}
+
+    monkeypatch.setattr(jobs, "apify_ml_search", fake_job)
+    c = kit.client()
+    assert c.post("/api/price-monitor/apify-search/run").status_code == 403
+    kit._use_settings(monkeypatch, dashboard_admins=kit.PAO, price_review_deciders=kit.DECIDERS)
+    r = c.post("/api/price-monitor/apify-search/run")
+    assert r.status_code == 202, r.text
+    assert calls == ["manual"]
+    assert c.get("/api/price-monitor/apify-search/run").json()["last"]["report"] == {"status": "ok"}
