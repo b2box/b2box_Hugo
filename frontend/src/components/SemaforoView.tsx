@@ -551,7 +551,7 @@ export default function SemaforoView({ initialReview = null }: { initialReview?:
             }}
             className="border-dashed text-muted-foreground"
           >
-            <span title="Los que alguien sacó del semáforo: no se miden ni se buscan, y Hugo no los activa">Descartados</span>{" "}
+            <span title="Los que alguien sacó del semáforo y están apagados: no se miden ni se buscan, y Hugo no los activa">Descartados</span>{" "}
             <span className="num-tabular">{nfmt(data?.descartados ?? 0)}</span>
           </FilterChip>
         )}
@@ -1235,6 +1235,11 @@ function RowActions({
   if (s.discarded) {
     return (
       <div className="mt-1.5 text-[11px] text-muted-foreground space-y-1">
+        {s.product.enabled && (
+          <Badge variant="warning" title="Lo descartaron, pero está publicado en Vendure: se sigue midiendo y Hugo no lo activa solo">
+            descartado pero publicado
+          </Badge>
+        )}
         <span className="block">
           Descartado{s.discarded.by ? ` por ${s.discarded.by}` : ""} · {fmtTime(s.discarded.at)}
           {s.discarded.reason ? ` · ${s.discarded.reason}` : ""}

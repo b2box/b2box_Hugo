@@ -185,7 +185,9 @@ def _kept_green_filter():
                 MarketPriceSnapshot.color == semaforo.VERDE,
                 MarketPriceSnapshot.match_origin == ORIGIN_OFICINA,
                 ~rejudged,
-                MarketPriceSnapshot.product_id.not_in(descartes.subquery()))  # type: ignore[union-attr]
+                # Un descartado apagado no se guarda; uno publicado sigue como cualquier otro.
+                or_(MarketPriceSnapshot.product_id.not_in(descartes.subquery()),  # type: ignore[union-attr]
+                    MarketPriceSnapshot.product_enabled.is_(True)))  # type: ignore[union-attr]
 
 
 def kept_greens(s: Session) -> set[str]:
@@ -556,7 +558,7 @@ def build_queue(limit: int, *, now: datetime | None = None, claimer: str | None 
     pasadas NEXT_VARIANT_AFTER desde su último resultado y sin variante de texto pendiente; el item lleva `"lens": True`.
     Lens solo desplaza el refresco de los sin dato, que repetiría la primera variante y daría lo mismo.
 
-    Los descartados del semáforo (pricing/descartes.py) no salen nunca.
+    Los descartados del semáforo (pricing/descartes.py) que están apagados no salen nunca.
 
     Un producto sale UNA vez: si salió como rojo (1) no se repite en los otros grupos. Los verdes acumulados
     (`kept_greens`) no salen en ningún grupo: su resultado no vence y las búsquedas quedan para los que no tienen dato.
@@ -602,7 +604,8 @@ def build_queue(limit: int, *, now: datetime | None = None, claimer: str | None 
                 .where(MarketPriceSnapshot.run_id == last_run, MarketPriceSnapshot.color == semaforo.ROJO,
                        MarketPriceSnapshot.match_origin == ORIGIN_OFICINA)
             ).all())
-        taken_by_others = _claimed_by_others(s, claimer, now, take_stale_oficina) | descartes.ids(s)
+        taken_by_others = _claimed_by_others(s, claimer, now, take_stale_oficina)
+        discarded = descartes.ids(s)
         keep = kept_greens(s)
         lens_rows = s.exec(
             select(MlLensResult.product_id, MlLensResult.ran_at, MlLensResult.queries).where(MlLensResult.status == "ok")
@@ -625,6 +628,8 @@ def build_queue(limit: int, *, now: datetime | None = None, claimer: str | None 
     expiring_rest: list[tuple[Any, ...]] = []
     for pid, ml_status, origin, name, enabled, captured in snaps:
         if not name or captured < still_measured or pid in taken_by_others:
+            continue
+        if pid in discarded and enabled is False:      # descartado y apagado; publicado se sigue buscando
             continue
         # Un rojo de la última corrida terminada manda sobre un verde de una corrida que no terminó.
         if pid in keep and pid not in reds:

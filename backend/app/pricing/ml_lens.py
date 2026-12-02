@@ -210,7 +210,7 @@ def eligible(limit: int, *, now: datetime | None = None) -> list[tuple[str, str,
     out: list[tuple[Any, ...]] = []
     for pid, ml_status, state, unmeasurable, image, name, enabled, captured in snaps:
         if (ml_status != "no_data" or state not in _NO_IGUAL or unmeasurable is not None
-                or captured < still_measured or pid not in searched or pid in discarded):
+                or captured < still_measured or pid not in searched or (pid in discarded and enabled is False)):
             continue
         if pid in lensed and not _due(*lensed[pid], now):
             continue

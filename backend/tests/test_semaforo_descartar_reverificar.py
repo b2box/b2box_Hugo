@@ -76,7 +76,7 @@ def _clean():
 
 
 def _discard(pid: str) -> None:
-    descartes.discard(pid, "pao@b2box", "dado de baja")
+    descartes.discard(pid, "pao", "dado de baja")
 
 
 # ─── verdes acumulados re-juzgados (bug del 02-dic) ────────────────────────
@@ -143,8 +143,17 @@ def client(monkeypatch) -> TestClient:
     return c
 
 
+def _disabled(*pids: str) -> None:
+    with Session(engine) as s:
+        for snap in s.exec(select(MarketPriceSnapshot).where(MarketPriceSnapshot.product_id.in_(pids))).all():  # type: ignore[attr-defined]
+            snap.product_enabled = False
+            s.add(snap)
+        s.commit()
+
+
 def test_discard_hides_the_product_from_the_table_and_every_count(client):
     _seed()                                   # 30 productos: 10 verdes, 5 amarillos, 3 rojos, 12 sin dato
+    _disabled("1", "20")                      # dados de baja en Vendure
     before = client.get("/api/price-monitor/snapshots").json()
     assert before["total"] == 30 and before["descartados"] == 0
 
@@ -175,6 +184,30 @@ def test_discard_hides_the_product_from_the_table_and_every_count(client):
     assert actions_ == ["semaforo_descartado", "semaforo_descarte_deshecho"]
 
 
+def test_a_discarded_but_published_product_stays_in_the_table_with_its_mark(client):
+    _seed()
+    client.post("/api/price-monitor/products/2/discard", json={"reason": "lo bajamos"})     # sigue publicado
+    out = client.get("/api/price-monitor/snapshots", params={"page_size": 200}).json()
+    assert out["total"] == 30 and out["descartados"] == 0
+    row = next(i for i in out["items"] if i["product"]["id"] == "2")
+    assert row["product"]["enabled"] is True and row["discarded"]["reason"] == "lo bajamos"
+    assert next(i for i in out["items"] if i["product"]["id"] == "3")["discarded"] is None
+
+
+def test_only_deciders_or_admins_can_discard(monkeypatch):
+    _seed()
+    _use_settings(monkeypatch, price_review_deciders="decisor@example.com")
+    nobody = TestClient(main_mod.app)
+    nobody.cookies.set(auth.COOKIE_NAME, auth.issue_session_token("otro"))
+    assert nobody.post("/api/price-monitor/products/1/discard").status_code == 403
+    assert not descartes.is_discarded("1")
+    decider = TestClient(main_mod.app)
+    decider.cookies.set(auth.COOKIE_NAME, auth.issue_session_token("decisor@example.com"))
+    assert decider.post("/api/price-monitor/products/1/discard").status_code == 200
+    assert nobody.delete("/api/price-monitor/products/1/discard").status_code == 403
+    assert decider.delete("/api/price-monitor/products/1/discard").status_code == 200
+
+
 def test_discard_validates_and_rejects_cross_site(client):
     _seed()
     assert client.post("/api/price-monitor/products/999/discard").status_code == 404
@@ -184,15 +217,18 @@ def test_discard_validates_and_rejects_cross_site(client):
     assert not descartes.is_discarded("1")
 
 
-async def test_a_discarded_product_is_not_measured_until_it_is_undone(world):
-    _discard("1")
+async def test_a_discarded_disabled_product_is_not_measured_until_it_is_undone(world):
+    _set("pm_include_disabled", 1)            # el 4 está deshabilitado en Vendure
+    _discard("4")
+    _discard("1")                             # descartado pero publicado: se sigue midiendo
     await price_monitor.run_price_monitor()
     first = max(s.run_id for s in _all_snaps())
-    assert "1" not in {s.product_id for s in _all_snaps() if s.run_id == first}
-    descartes.undo("1", "pao@b2box")
+    measured = {s.product_id for s in _all_snaps() if s.run_id == first}
+    assert "4" not in measured and "1" in measured
+    descartes.undo("4", "pao")
     await price_monitor.run_price_monitor()
     last = max(s.run_id for s in _all_snaps())
-    assert "1" in {s.product_id for s in _all_snaps() if s.run_id == last}
+    assert "4" in {s.product_id for s in _all_snaps() if s.run_id == last}
 
 
 def _no_data_snaps(*pids: str) -> None:
@@ -212,6 +248,12 @@ def test_a_discarded_product_is_not_queued_nor_lensed(_clean_results):
     _no_data_snaps("71", "72")
     _discard("71")
     assert [i["product_id"] for i in oficina_ml.build_queue(10)] == ["72"]
+    with Session(engine) as s:               # uno descartado pero publicado sí se busca
+        s.add(MarketPriceSnapshot(run_id=1, product_id="73", ml_status="no_data", product_name="Termo acero 73",
+                                  product_enabled=True))
+        s.commit()
+    _discard("73")
+    assert sorted(i["product_id"] for i in oficina_ml.build_queue(10)) == ["72", "73"]
     with Session(engine) as s:          # ya buscado por texto: candidato a Lens
         for pid in ("71", "72"):
             s.add(MlWebResult(product_id=pid, query="termo", fetched_at=utcnow().replace(microsecond=0),
@@ -225,6 +267,9 @@ def test_a_discarded_product_is_not_queued_nor_lensed(_clean_results):
 async def test_a_discarded_green_is_not_rescued_nor_kept(webw):
     await _lost_green(webw)
     _discard("3")
+    with Session(engine) as s:
+        assert oficina_ml.kept_greens(s) == {"3"}            # publicado: sigue siendo un verde acumulado
+    _disabled("3")                                           # dado de baja: ya no
     with Session(engine) as s:
         assert oficina_ml.kept_greens(s) == set()
     assert oficina_ml.restore_greens() == 0
@@ -289,16 +334,18 @@ def apify(monkeypatch):
     monkeypatch.setattr(settings, "apify_meli_search_timeout_s", 30, raising=False)
     monkeypatch.setattr(ams, "_POLL_INTERVAL_S", 0.0)
     with Session(engine) as s:
-        row = s.get(Setting, ams.COUNTER_KEY)
-        if row is not None:
-            s.delete(row)
+        for key in (ams.COUNTER_KEY, reverify.COUNTER_KEY):
+            row = s.get(Setting, key)
+            if row is not None:
+                s.delete(row)
         s.commit()
     runtime.invalidate()
     runtime.set_value("apify_meli_search_enabled", 1)
     runtime.set_value("apify_meli_search_daily_max", 5)
     yield settings
     with Session(engine) as s:
-        for key in (ams.COUNTER_KEY, "apify_meli_search_enabled", "apify_meli_search_daily_max"):
+        for key in (ams.COUNTER_KEY, reverify.COUNTER_KEY, "apify_meli_search_enabled", "apify_meli_search_daily_max",
+                    "pm_reverify_daily_max"):
             row = s.get(Setting, key)
             if row is not None:
                 s.delete(row)
@@ -470,3 +517,123 @@ async def test_reverify_end_to_end_recolors_only_that_product(webw, apify, monke
     with Session(engine) as s:
         run = s.get(PriceMonitorRun, three.run_id)
     assert run.n_verde == 2
+
+
+# ─── Ajustes de la revisión de seguridad ───────────────────────────────────
+
+
+def test_reverify_at_most_two_at_a_time():
+    reverify._inflight.update({"60", "61"})
+    assert reverify.blocker_now("62") == (429, "Hay reverificaciones en curso: probá en un par de minutos.")
+
+
+async def test_reverify_has_its_own_daily_cap_and_also_spends_the_nightly_one(apify, monkeypatch):
+    _one_snapshot()
+    fake = FakeApify().install(monkeypatch)
+    _fake_measure(monkeypatch)
+    runtime.set_value("pm_reverify_daily_max", 1)
+    await reverify.start("50", "admin")
+    assert reverify.states()["50"]["status"] == "ok"
+    assert daily_budget.used_today(reverify.COUNTER_KEY) == 1 and daily_budget.used_today(ams.COUNTER_KEY) == 1
+    reverify.reset_for_tests()
+    code, text = reverify.blocker("50")
+    assert code == 429 and "tope de «Reverificar»" in text
+    assert fake.starts == 1
+
+
+def test_reverify_setting_is_in_the_runtime_schema():
+    meta = next(m for m in runtime.SETTINGS_SCHEMA if m.key == "pm_reverify_daily_max")
+    assert (meta.min, meta.max, meta.group) == (0, 200, "monitor")
+    assert int(runtime.get("pm_reverify_daily_max")) == 50
+
+
+async def test_reverify_crash_after_reserving_still_audits(apify, monkeypatch):
+    _one_snapshot()
+    FakeApify().install(monkeypatch)
+    _fake_measure(monkeypatch)
+
+    async def _boom(*a, **kw):
+        raise RuntimeError("se cayó")
+
+    monkeypatch.setattr(ams, "search_one", _boom)
+    await reverify.start("50", "admin")
+    state = reverify.states()["50"]
+    assert state["status"] == "error" and "RuntimeError" in state["reason"]
+    assert daily_budget.used_today(ams.COUNTER_KEY) == 1
+    with Session(engine) as s:
+        row = s.exec(select(AuditLog).where(AuditLog.action == "apify_ml_search_run")).one()
+    assert "error" in row.detail and "50" in row.detail
+
+
+def test_reverify_status_hides_who_to_non_admins(client):
+    reverify._state["50"] = {"status": "ok", "started": utcnow(), "by": "admin"}
+    assert client.get("/api/price-monitor/reverify").json()["items"]["50"]["by"] == "admin"
+    other = TestClient(main_mod.app)
+    other.cookies.set(auth.COOKIE_NAME, auth.issue_session_token("otro"))
+    assert "by" not in other.get("/api/price-monitor/reverify").json()["items"]["50"]
+
+
+async def test_discarded_while_reading_vendure_is_not_written(monkeypatch):
+    from app.vendure.client import ReviewGuard
+
+    with Session(engine) as s:
+        item = PriceReviewItem(product_id="9", state=pr.POR_ACTIVAR, open_key="9")
+        s.add(item)
+        s.commit()
+        s.refresh(item)
+    writes: list[tuple[str, bool]] = []
+
+    class _Client:
+        async def get_review_guard(self, pid):
+            _discard(pid)                          # alguien lo descarta justo mientras se lee Vendure
+            return ReviewGuard(enabled=False, approval_status=None, has_supplier_contact=False, name="Termo")
+
+        async def set_enabled(self, pid, value):
+            writes.append((pid, value))
+            return value
+
+    async def _no_ban(*a, **kw):
+        return None
+
+    monkeypatch.setattr(actions, "_prohibido_blocker", _no_ban)
+    runtime.set_value("pm_mode", 2)                # la guarda de `act` pasa: todavía no estaba descartado
+    with pytest.raises(actions.ActionError) as exc:
+        await actions.act(int(item.id), actions.ACTIVAR_AUTO, pr.ACTOR_AUTO, expected_state=pr.POR_ACTIVAR,
+                          client=_Client())
+    assert exc.value.code == "descartado" and writes == []
+    with Session(engine) as s:
+        assert s.get(PriceReviewItem, item.id).state == pr.POR_ACTIVAR
+
+
+def test_restore_duplicates_skips_discarded(client, monkeypatch):
+    from app.api import routes as api_routes
+
+    enabled: dict[str, bool] = {"d1": False, "d2": False}
+
+    class _Vendure:
+        async def get_enabled_status(self, pid):
+            return enabled[pid]
+
+        async def enable_product(self, pid):
+            enabled[pid] = True
+
+    monkeypatch.setattr(api_routes, "VendureClient", _Vendure)
+    runtime.set_value("prohibidos_gate", 0)
+    with Session(engine) as s:
+        for pid in ("d1", "d2"):
+            s.add(AuditLog(action="duplicate_disabled", source="audit", product_id=pid, before='{"enabled": true}'))
+        s.commit()
+    _discard("d1")
+    try:
+        out = client.post("/api/restore-duplicates?confirm=true&safe=true").json()
+    finally:
+        with Session(engine) as s:
+            for row in s.exec(select(AuditLog).where(AuditLog.product_id.in_(("d1", "d2", "(bulk)")))).all():  # type: ignore[attr-defined]
+                s.delete(row)
+            row = s.get(Setting, "prohibidos_gate")
+            if row is not None:
+                s.delete(row)
+            s.commit()
+        runtime.invalidate()
+    assert out["skipped_descartado"] == 1 and out["restored"] == 1
+    assert enabled == {"d1": False, "d2": True}

@@ -36,6 +36,13 @@ from tests.test_semaforo_descartar_reverificar import (  # noqa: E402,F401,F811
 
 def test_undiscard_restores_every_count_exactly(client):
     _seed()
+    # Regla de la revisión de seguridad: solo se esconden los descartados APAGADOS (uno publicado se sigue midiendo).
+    with Session(engine) as s:
+        for snap in s.exec(select(MarketPriceSnapshot).where(
+                MarketPriceSnapshot.product_id.in_(("1", "11", "16", "20")))).all():  # type: ignore[attr-defined]
+            snap.product_enabled = False
+            s.add(snap)
+        s.commit()
     keys = ("total", "colors", "estimated_colors", "states", "para_confirmar", "descartados")
     before = {k: client.get("/api/price-monitor/snapshots").json()[k] for k in keys}
     for pid in ("1", "11", "16", "20"):          # verde, amarillo, rojo, sin dato
@@ -87,8 +94,6 @@ async def test_discard_with_an_open_bandeja_item_leaves_it_untouched_and_the_gat
         assert got.state == pr.POR_ACTIVAR            # la ficha sigue abierta: decide una persona
 
 
-@pytest.mark.xfail(strict=True, reason="QA PR #73: price_recalc._reactivate reserva el cupo antes de que act frene por "
-                   "descartado, y la ficha queda en «corrigiendo»: cada aviso vuelve a gastar un cupo")
 async def test_recalc_reactivation_of_a_discarded_product_does_not_spend_the_daily_slot():
     """`act` frena la reactivación de un descartado; el cupo del día no debería gastarse en eso."""
     from types import SimpleNamespace
@@ -189,8 +194,6 @@ async def test_failed_search_keeps_the_previous_fresh_result(apify, monkeypatch)
     assert set(oficina_ml.load_fresh()) == before
 
 
-@pytest.mark.xfail(strict=True, reason="QA PR #73: reverify._measure no vuelve a mirar si arrancó la corrida: pisa el "
-                   "snapshot de la corrida en curso y recuenta una corrida sin terminar")
 async def test_a_run_that_starts_during_the_search_is_not_overwritten(apify, monkeypatch):
     """Si la corrida de la noche arranca mientras Apify busca, Reverificar no debería pisar su snapshot en curso."""
     _one_snapshot()

@@ -1,15 +1,19 @@
 """«Descartar» del semáforo: una persona saca un producto (en general uno que dio de baja en Vendure) y Hugo deja de
 ocuparse de él.
 
-Un producto descartado (tabla `semaforo_descarte`):
+Un producto descartado (tabla `semaforo_descarte`) que está APAGADO en Vendure:
 
   * no sale en la tabla ni en los contadores del semáforo (salvo con el filtro «Descartados»);
   * no se mide en la corrida de la noche ni en la manual (`price_monitor._evaluate_catalog`);
   * no entra en la cola de búsquedas de ML (Apify, Lens, la Mac: `oficina_ml.build_queue`, `ml_lens.eligible`) ni lo
-    rescata `oficina_ml.restore_greens`;
-  * Hugo NUNCA lo activa solo: el portón lo saltea y `price_review_actions.act` frena cualquier activación automática.
+    rescata `oficina_ml.restore_greens`.
 
-«Volver a medir» borra la fila y todo vuelve a ser como antes. Cada cambio deja una fila en el audit log con quién."""
+Si alguien lo vuelve a PUBLICAR, se mide y se busca como cualquier otro (la protección del rojo sigue andando) y se ve en
+la tabla con la marca «descartado pero publicado». Siempre, prendido o no: Hugo NUNCA lo activa solo (el portón lo saltea,
+`price_review_actions.act` frena toda activación automática) y la restauración masiva de duplicados no lo prende.
+
+Lo deciden quienes deciden en la bandeja (o un admin). «Volver a medir» borra la fila y todo vuelve a ser como antes.
+Cada cambio deja una fila en el audit log con quién."""
 
 from __future__ import annotations
 

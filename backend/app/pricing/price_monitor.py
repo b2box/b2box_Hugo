@@ -1584,10 +1584,11 @@ async def _evaluate_catalog(run_id: int, trigger: str, products: list[VendurePro
     include_disabled = bool(int(runtime.get("pm_include_disabled") or 0))
     # Un producto con ficha viva en la bandeja se mide siempre: si lo apagó Hugo, hay que saber si se arregló.
     live = set() if include_disabled else _live_review_products()
-    # Los que una persona descartó no se miden (pricing/descartes.py).
+    # Los que una persona descartó no se miden (pricing/descartes.py), salvo que estén publicados: ahí el semáforo sigue
+    # cuidándolos (un rojo publicado se tiene que ver).
     discarded = await asyncio.to_thread(descartes.ids)
     for p in products:
-        if (p.enabled or include_disabled or p.id in live) and p.id not in discarded:
+        if (p.enabled or include_disabled or p.id in live) and (p.enabled or p.id not in discarded):
             unique.setdefault(p.id, p)
     enabled = list(unique.values())
     done = _done_product_ids(run_id)

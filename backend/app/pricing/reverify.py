@@ -39,6 +39,10 @@ from app.pricing import price_review as pr
 log = logging.getLogger(__name__)
 
 COOLDOWN = timedelta(minutes=10)
+# Reverificaciones a la vez (de todos los productos): cada una es una corrida de Apify y una medición con el juez.
+MAX_INFLIGHT = 2
+# Cupo propio de los clics (día UTC, como el de la noche); runtime `pm_reverify_daily_max`.
+COUNTER_KEY = "reverify_daily"
 # Cuánto se recuerda el resultado de una reverificación para mostrarlo en la tabla.
 KEEP_STATE = timedelta(hours=2)
 # Columnas del snapshot que la reverificación NO pisa: la fila sigue siendo de su corrida, y el color anterior es el de
@@ -65,6 +69,8 @@ def blocker_now(product_id: str, now: datetime | None = None) -> tuple[int, str]
     now = now or utcnow()
     if product_id in _inflight:
         return 409, "Ya se está verificando."
+    if len(_inflight) >= MAX_INFLIGHT:
+        return 429, "Hay reverificaciones en curso: probá en un par de minutos."
     started = (_state.get(product_id) or {}).get("started")
     if started is not None and now - started < COOLDOWN:
         wait = max(1, round((COOLDOWN - (now - started)).total_seconds() / 60))
@@ -87,11 +93,18 @@ def blocker(product_id: str, now: datetime | None = None) -> tuple[int, str] | N
     with Session(engine) as s:
         if latest_snapshot(s, product_id) is None:
             return 404, "El semáforo nunca midió este producto."
+    own, own_used = daily_max(), daily_budget.used_today(COUNTER_KEY)
+    if own_used >= own:
+        return 429, f"Se llegó al tope de «Reverificar» de hoy ({own_used} de {own}). Se renueva a las 00:00 UTC."
     budget = ams.daily_max()
     used = daily_budget.used_today(ams.COUNTER_KEY)
     if used >= budget:
         return 429, f"Sin cupo de Apify hoy ({used} de {budget} búsquedas). Se renueva a las 00:00 UTC."
     return None
+
+
+def daily_max() -> int:
+    return max(0, int(runtime.get("pm_reverify_daily_max") or 0))
 
 
 def start(product_id: str, actor: str) -> asyncio.Task:
@@ -102,12 +115,14 @@ def start(product_id: str, actor: str) -> asyncio.Task:
     return asyncio.create_task(_run(product_id, actor))
 
 
-def states(now: datetime | None = None) -> dict[str, dict[str, Any]]:
-    """Lo que la tabla muestra: las reverificaciones en curso y las de las últimas horas."""
+def states(now: datetime | None = None, *, with_actor: bool = True) -> dict[str, dict[str, Any]]:
+    """Lo que la tabla muestra: las reverificaciones en curso y las de las últimas horas. Quién la pidió, solo con
+    `with_actor` (a un administrador)."""
     now = now or utcnow()
     for pid in [p for p, st in _state.items() if now - st["started"] > KEEP_STATE and p not in _inflight]:
         _state.pop(pid, None)
-    return {pid: {**st, "started": st["started"].isoformat() + "Z"} for pid, st in _state.items()}
+    return {pid: {**{k: v for k, v in st.items() if with_actor or k != "by"}, "started": st["started"].isoformat() + "Z"}
+            for pid, st in _state.items()}
 
 
 async def _run(product_id: str, actor: str) -> None:
@@ -157,14 +172,26 @@ async def _search(product_id: str, actor: str) -> ams.SearchOutcome:
         if not await asyncio.to_thread(oficina_ml.claim, [product_id], claimer, ams._CLAIM_LEASE,
                                        take_stale_oficina=True):
             raise ReverifyError("Lo está buscando la búsqueda de la noche: probá en un rato.")
+        if await asyncio.to_thread(daily_budget.reserve_up_to, COUNTER_KEY, daily_max(), 1) < 1:
+            raise ReverifyError("Se llegó al tope de «Reverificar» de hoy. Se renueva a las 00:00 UTC.")
+        # shortcut: si después no alcanza el cupo de la noche, el del botón ya reservado no se devuelve (daily_budget
+        # no tiene devolución); a lo sumo se pierde un clic del tope propio.
         if await asyncio.to_thread(daily_budget.reserve_up_to, ams.COUNTER_KEY, ams.daily_max(), 1) < 1:
             raise ReverifyError("Sin cupo de Apify hoy. Se renueva a las 00:00 UTC.")
-        out = await ams.search_one(http, product_id, query, actor=actor_id, build=build, headers=headers,
-                                   timeout_s=int(s.apify_meli_search_timeout_s), limit=oficina_ml._max_candidates())
         report = ams.RunReport()
-        await asyncio.to_thread(ams._store, [out], report)
-        report.status, report.reason = ("ok" if out.status != "error" else "error"), f"producto {product_id}"
-        await asyncio.to_thread(ams._audit, report, f"reverificar, {actor}")
+        try:
+            out = await ams.search_one(http, product_id, query, actor=actor_id, build=build, headers=headers,
+                                       timeout_s=int(s.apify_meli_search_timeout_s), limit=oficina_ml._max_candidates())
+            await asyncio.to_thread(ams._store, [out], report)
+            report.status, report.reason = ("ok" if out.status != "error" else "error"), f"producto {product_id}"
+        except Exception as exc:
+            # El cupo ya se reservó: la búsqueda queda en el audit log aunque algo reviente después (gasto para arriba).
+            report.status, report.reason = "error", f"producto {product_id}: error {type(exc).__name__}"
+            report.searches = max(report.searches, 1)
+            report.usd_imputado = max(report.usd_imputado, ams._WORST_USD_PER_RUN)
+            raise
+        finally:
+            await asyncio.to_thread(ams._audit, report, f"reverificar, {actor}")
         return out
     finally:
         await asyncio.to_thread(oficina_ml.release, claimer)
@@ -175,9 +202,19 @@ async def _reverify(product_id: str, actor: str) -> dict[str, Any]:
     out = await _search(product_id, actor)
     if out.status == "error":
         raise ReverifyError(f"La búsqueda en Mercado Libre falló: {out.reason}.")
+    # La búsqueda tarda 1-2 min: si mientras tanto arrancó la corrida, no se pisa su snapshot (ya usa lo buscado).
+    if await asyncio.to_thread(_run_in_progress):
+        raise ReverifyError(_RUN_STARTED)
     snap = await _measure(product_id)
     return {"color": snap["color"], "ml_status": snap["ml_status"], "match_state": snap.get("match_state"),
             "results": len(out.candidates), "snapshot_id": snap["id"]}
+
+
+_RUN_STARTED = ("La búsqueda quedó guardada, pero arrancó la corrida del semáforo: el color nuevo lo pone esa corrida.")
+
+
+def _run_in_progress() -> bool:
+    return price_monitor.price_monitor_lock.locked() or price_monitor.has_unfinished_run()
 
 
 async def _measure(product_id: str) -> dict[str, Any]:
@@ -215,6 +252,8 @@ async def _measure(product_id: str) -> dict[str, Any]:
 def _save(snapshot_id: int, new: MarketPriceSnapshot) -> dict[str, Any]:
     """Reescribe el snapshot en el lugar, con las tiendas de su corrida, la marca de la bandeja y los contadores, en UNA
     transacción."""
+    if _run_in_progress():                       # pudo arrancar mientras se medía (el juez tarda)
+        raise ReverifyError(_RUN_STARTED)
     with Session(engine) as s:
         row = s.get(MarketPriceSnapshot, snapshot_id)
         if row is None:

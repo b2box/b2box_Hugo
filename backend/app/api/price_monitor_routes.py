@@ -233,9 +233,11 @@ def _color_condition(color: str) -> list[Any]:
 def _scope_conditions(enabled: str, match: str | None, origin: str | None,
                       estimated: str | None = None, review: str | None = None, discarded: bool = False) -> list[Any]:
     """Condiciones SQL de enabled / match / origin / estimated / review / descartados (sin `discarded`, los descartados
-    no se ven ni cuentan en ningún chip; con `discarded`, solo ellos)."""
-    in_discarded = MarketPriceSnapshot.product_id.in_(descartes.subquery())  # type: ignore[union-attr]
-    conds: list[Any] = [in_discarded if discarded else not_(in_discarded)]
+    APAGADOS no se ven ni cuentan en ningún chip; con `discarded`, solo ellos). Un descartado publicado se ve como
+    cualquier otro (con su marca): el semáforo lo sigue midiendo."""
+    hidden = and_(MarketPriceSnapshot.product_id.in_(descartes.subquery()),  # type: ignore[union-attr]
+                  MarketPriceSnapshot.product_enabled.is_(False))  # type: ignore[union-attr]
+    conds: list[Any] = [hidden if discarded else not_(hidden)]
     # La marca que se ve: la del recálculo de día si lo hubo (la de la noche queda para la racha).
     flag = case((MarketPriceSnapshot.recalc_at.is_not(None), MarketPriceSnapshot.recalc_flag),  # type: ignore[union-attr]
                 else_=MarketPriceSnapshot.review_flag)
@@ -409,7 +411,7 @@ async def list_snapshots(
         for name in ("igual", "solo_similar", "solo_diferente", "ninguno")
     }
     items = store_match.decorate_items(session, run_id, [price_monitor.snapshot_to_dict(r) for r in rows])
-    if discarded and items:
+    if items:      # la marca de descartado va en todas las filas (también la del descartado publicado)
         marks = {d.product_id: descartes.as_dict(d) for d in session.exec(select(SemaforoDescarte).where(
             SemaforoDescarte.product_id.in_([i["product"]["id"] for i in items]))).all()}  # type: ignore[attr-defined]
         for item in items:
@@ -618,6 +620,12 @@ def _known_product(session: Session, product_id: str) -> None:
         raise HTTPException(404, "el semáforo nunca midió ese producto")
 
 
+def _decider_or_admin(request: Request) -> str:
+    """Descartar saca al producto de la protección del semáforo: lo decide quien decide en la bandeja, o un admin."""
+    auth._reject_cross_site(request, _CROSS_SITE)
+    return auth.admin_username(request) or auth.require_decider(request)
+
+
 @router.post("/products/{product_id}/discard")
 async def discard_product(
     request: Request,
@@ -626,14 +634,13 @@ async def discard_product(
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """«Descartar»: saca el producto del semáforo (no se mide, no se busca en ML, Hugo nunca lo activa solo; ver
-    pricing/descartes.py). Mismo permiso que «Es el mismo»: cualquier sesión del dashboard. Idempotente."""
-    auth._reject_cross_site(request, _CROSS_SITE)
+    pricing/descartes.py). Quienes deciden en la bandeja (PRICE_REVIEW_DECIDERS) o un administrador. Idempotente."""
+    actor = _decider_or_admin(request)
     _known_product(session, product_id)
     raw = body.reason if body else None
     reason = clean_line(raw, len(raw)) if raw else None
     if reason and len(reason) > descartes.REASON_MAX:
         raise HTTPException(400, f"el motivo puede tener hasta {descartes.REASON_MAX} caracteres")
-    actor = auth.session_username(request.cookies.get(auth.COOKIE_NAME))
     mark, added = await asyncio.to_thread(descartes.discard, product_id, actor, reason or None)
     return {"product_id": product_id, "discarded": mark, "already": not added}
 
@@ -644,8 +651,7 @@ async def undiscard_product(
     product_id: str = Path(..., min_length=1, max_length=PRODUCT_ID_MAX_LEN),
 ) -> dict[str, Any]:
     """«Volver a medir»: deshace «Descartar». La próxima corrida lo vuelve a medir y a buscar como antes."""
-    auth._reject_cross_site(request, _CROSS_SITE)
-    actor = auth.session_username(request.cookies.get(auth.COOKIE_NAME))
+    actor = _decider_or_admin(request)
     if not await asyncio.to_thread(descartes.undo, product_id, actor):
         raise HTTPException(404, "ese producto no estaba descartado")
     return {"product_id": product_id, "removed": True}
@@ -671,9 +677,9 @@ async def reverify_product(
 
 
 @router.get("/reverify")
-async def reverify_status() -> dict[str, Any]:
-    """Las reverificaciones en curso y las de las últimas horas, por producto."""
-    return {"items": reverify.states()}
+async def reverify_status(request: Request) -> dict[str, Any]:
+    """Las reverificaciones en curso y las de las últimas horas, por producto. Quién la pidió, solo a un admin."""
+    return {"items": reverify.states(with_actor=auth.admin_username(request) is not None)}
 
 
 # ─── Portón ya («Aplicar ahora») ──────────────────────────────────

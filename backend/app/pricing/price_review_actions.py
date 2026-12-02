@@ -564,6 +564,10 @@ async def _apply(item: PriceReviewItem, mv: _Move, actor: str, client: VendureCl
             raise _not_sold(item, mv, actor, *banned)
     if not _still_pending(item, mv):
         raise _state_changed(_load(int(item.id))[0])  # type: ignore[arg-type]
+    if target and mv.action in (ACTIVAR_AUTO, REACTIVAR_AUTO) and descartes.is_discarded(item.product_id):
+        # Lo descartaron mientras se leía Vendure: no se escribe y la ficha vuelve a como estaba.
+        _undo_move(item, mv, actor, "reactivar_a_mano", "descartado", text="No se activó: descartado del semáforo.")
+        raise ActionError(409, "descartado", "El producto está descartado del semáforo: Hugo no lo activa solo.", item)
     try:
         async with asyncio.timeout_at(deadline):
             got = await client.set_enabled(item.product_id, target)
