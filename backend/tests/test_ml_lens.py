@@ -805,3 +805,11 @@ async def test_b5_prendido_y_tope_se_releen_entre_lotes(lens, monkeypatch, chang
     assert [len(b["imageUrls"]) for _, b in world.lens_starts] == [5]
     assert report.lens["products"] == 5
     assert report.lens["status"] == ("stopped" if change == "apagado" else "over_budget")
+
+
+def test_by_image_ignora_image_url_que_no_es_texto():
+    """Salida de un tercero: un imageUrl lista u objeto no rompe el reparto (antes: TypeError unhashable)."""
+    from app.pricing import ml_lens
+
+    items = [{"imageUrl": ["x"]}, {"imageUrl": "https://a/1.jpg", "ok": 1}, {"imageUrl": {"a": 1}}]
+    assert ml_lens._by_image(items, ["https://a/1.jpg", "https://a/2.jpg"]) == {0: {"imageUrl": "https://a/1.jpg", "ok": 1}}

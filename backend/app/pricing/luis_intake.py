@@ -162,15 +162,16 @@ async def lens_one(intake_id: int) -> str:
     if not token:
         _set_lens(intake_id, LENS_OFF, [], 0.0)
         return LENS_OFF
-    if await asyncio.to_thread(daily_budget.reserve_up_to, COUNTER_KEY, daily_max(), 1) < 1:
-        return LENS_PENDING                                   # sin cupo hoy: queda pendiente para mañana
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
     async with ams._new_client(_RUN_TIMEOUT_S + 30.0) as http:
-        level = await ams._actor_permission(http, ml_lens._ACTOR, headers)
-        if level != ams._REQUIRED_PERMISSION:
-            log.warning("Luis/Lens: el actor no corre con permisos limitados (%s)", level or "desconocido")
+        # Permisos antes del cupo: un actor que no se puede correr no gasta un lugar del día.
+        refusal = ams.permission_refusal(await ams._actor_permission(http, ml_lens._ACTOR, headers))
+        if refusal:
+            log.warning("Luis/Lens: %s", refusal)
             _set_lens(intake_id, LENS_ERROR, [], 0.0)
             return LENS_ERROR
+        if await asyncio.to_thread(daily_budget.reserve_up_to, COUNTER_KEY, daily_max(), 1) < 1:
+            return LENS_PENDING                               # sin cupo hoy: queda pendiente para mañana
         run = _Run(n=1)
         step = _HttpOnly(http, headers)
         try:

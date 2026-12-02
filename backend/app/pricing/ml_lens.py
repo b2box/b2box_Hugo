@@ -411,7 +411,8 @@ def _by_image(items: list, urls: list[str]) -> dict[int, dict]:
     index = {url: i for i, url in enumerate(urls)}
     out: dict[int, dict] = {}
     for item in items[: len(urls) * 2]:
-        idx = index.get(item.get("imageUrl")) if isinstance(item, dict) else None
+        url = item.get("imageUrl") if isinstance(item, dict) else None
+        idx = index.get(url) if isinstance(url, str) else None     # salida de un tercero: una lista acá no rompe la noche
         if idx is not None and idx not in out:
             out[idx] = item
     return out
