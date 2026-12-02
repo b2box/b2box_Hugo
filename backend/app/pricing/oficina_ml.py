@@ -37,6 +37,7 @@ from sqlalchemy import and_, delete, or_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import aliased
 from sqlmodel import Session, func, select
 
 from app import runtime
@@ -44,7 +45,7 @@ from app.clock import utcnow
 from app.config import get_settings
 from app.db.models import MarketPriceSnapshot, MlLensResult, MlWebClaim, MlWebResult, PriceMonitorRun
 from app.db.session import engine
-from app.pricing import market_query, semaforo
+from app.pricing import descartes, market_query, semaforo
 from app.pricing.market_ml import (
     ORIGIN_OFICINA,
     MlCandidate,
@@ -164,16 +165,27 @@ def _kept_green_filter():
     """Verdes acumulados (`pm_keep_greens`): productos cuya última medición CON IDÉNTICO con precio (`ml_status` ok,
     desde KEEP_GREENS_SINCE) dio VERDE con un precio que trajeron Apify o la oficina. Las mediciones sin dato de
     después (el resultado venció) no cuentan: así se recuperan los verdes que se perdieron por TTL. Si la última
-    medición con precio dio amarillo o rojo (cambió nuestro precio), ya no es un verde acumulado."""
+    medición con precio dio amarillo o rojo (cambió nuestro precio), ya no es un verde acumulado. Tampoco si una medición
+    posterior volvió a juzgar publicaciones y no encontró ninguna igual (ver `rejudged`), ni si está descartado."""
     last_priced = (select(func.max(MarketPriceSnapshot.id))
                    .where(MarketPriceSnapshot.ml_status == "ok",
                           # Ventana acotada: un verde acumulado se vuelve a medir cada noche, así que 60 días sobran.
                           MarketPriceSnapshot.captured_at >= max(KEEP_GREENS_SINCE,  # type: ignore[operator]
                                                                  utcnow() - KEEP_GREENS_WINDOW))
                    .group_by(MarketPriceSnapshot.product_id))
+    # Re-juzgado: una medición posterior que SÍ tuvo publicaciones de la web (`web_state` ok) y el juez no encontró
+    # ninguna igual. No es un dato vencido: el verde se perdió de verdad y el producto vuelve a la cola de siempre.
+    # (Una medición sin dato por un resultado vencido no tiene `web_state` ok: esa no le saca el verde.)
+    later = aliased(MarketPriceSnapshot)
+    rejudged = (select(later.id)
+                .where(later.product_id == MarketPriceSnapshot.product_id, later.id > MarketPriceSnapshot.id,
+                       later.ml_status == "no_data", later.web_state == ST_OK)
+                .exists())
     return and_(MarketPriceSnapshot.id.in_(last_priced),  # type: ignore[union-attr]
                 MarketPriceSnapshot.color == semaforo.VERDE,
-                MarketPriceSnapshot.match_origin == ORIGIN_OFICINA)
+                MarketPriceSnapshot.match_origin == ORIGIN_OFICINA,
+                ~rejudged,
+                MarketPriceSnapshot.product_id.not_in(descartes.subquery()))  # type: ignore[union-attr]
 
 
 def kept_greens(s: Session) -> set[str]:
@@ -544,6 +556,8 @@ def build_queue(limit: int, *, now: datetime | None = None, claimer: str | None 
     pasadas NEXT_VARIANT_AFTER desde su último resultado y sin variante de texto pendiente; el item lleva `"lens": True`.
     Lens solo desplaza el refresco de los sin dato, que repetiría la primera variante y daría lo mismo.
 
+    Los descartados del semáforo (pricing/descartes.py) no salen nunca.
+
     Un producto sale UNA vez: si salió como rojo (1) no se repite en los otros grupos. Los verdes acumulados
     (`kept_greens`) no salen en ningún grupo: su resultado no vence y las búsquedas quedan para los que no tienen dato.
 
@@ -588,7 +602,7 @@ def build_queue(limit: int, *, now: datetime | None = None, claimer: str | None 
                 .where(MarketPriceSnapshot.run_id == last_run, MarketPriceSnapshot.color == semaforo.ROJO,
                        MarketPriceSnapshot.match_origin == ORIGIN_OFICINA)
             ).all())
-        taken_by_others = _claimed_by_others(s, claimer, now, take_stale_oficina)
+        taken_by_others = _claimed_by_others(s, claimer, now, take_stale_oficina) | descartes.ids(s)
         keep = kept_greens(s)
         lens_rows = s.exec(
             select(MlLensResult.product_id, MlLensResult.ran_at, MlLensResult.queries).where(MlLensResult.status == "ok")

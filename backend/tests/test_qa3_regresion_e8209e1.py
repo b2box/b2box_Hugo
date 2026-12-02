@@ -62,7 +62,7 @@ NEW_ITEM_KEYS = {"ml_variant", "web_via", "unmeasurable", "data_at", "review_fla
 NEW_RUN_KEYS = {"variants", "oficina", "failures", "skipped", "cut"}
 NEW_SUMMARY_KEYS = {"oficina"}
 # Contador de «Para confirmar» en la lista de snapshots.
-NEW_LIST_KEYS = {"para_confirmar"}
+NEW_LIST_KEYS = {"para_confirmar", "descartados"}
 
 CONFIGS: dict[str, dict] = {
     "defecto": {},

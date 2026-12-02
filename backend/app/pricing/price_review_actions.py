@@ -74,6 +74,7 @@ from app import prohibidos, runtime
 from app.clock import utcnow
 from app.db.models import AuditLog, LuisIntake, PriceReviewEvent, PriceReviewItem, ProhibidoAnulado
 from app.db.session import engine
+from app.pricing import descartes
 from app.pricing import price_review as pr
 from app.pricing.price_review_digest import clean
 from app.pricing.safe_error import error_code
@@ -405,6 +406,9 @@ async def act(item_id: int, action: str, actor: str, *, expected_state: str, mot
         raise _state_changed(item)
     if action != DESHACER and _mode() == 0:
         raise ActionError(409, "modo_sombra", "La bandeja está en modo sombra: las decisiones están frenadas.", item)
+    if action in (ACTIVAR_AUTO, REACTIVAR_AUTO) and descartes.is_discarded(item.product_id):
+        # Una persona lo sacó del semáforo («Descartar»): Hugo no lo prende solo por ningún camino.
+        raise ActionError(409, "descartado", "El producto está descartado del semáforo: Hugo no lo activa solo.", item)
     now = utcnow()
     if action == DESHACER:
         mv, code = _plan_undo(item, now), "revertido"

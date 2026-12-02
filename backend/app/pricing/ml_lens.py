@@ -41,7 +41,7 @@ from app.db.models import MarketPriceSnapshot, MlLensResult, MlWebResult
 from app.db.session import engine
 from app.ingest.apify_1688 import _json, _request_bounded, _Run, allowed_image_url
 from app.pricing import apify_ml_search as ams
-from app.pricing import daily_budget, market_query, oficina_ml
+from app.pricing import daily_budget, descartes, market_query, oficina_ml
 from app.pricing.market_ml import _clean_https_parts, _host_in
 
 log = logging.getLogger(__name__)
@@ -205,11 +205,12 @@ def eligible(limit: int, *, now: datetime | None = None) -> list[tuple[str, str,
         ).all())
         lensed = {pid: (ran_at, status) for pid, ran_at, status in s.exec(
             select(MlLensResult.product_id, MlLensResult.ran_at, MlLensResult.status)).all()}
+        discarded = descartes.ids(s)
     still_measured = max((row[7] for row in snaps), default=now) - oficina_ml.SNAPSHOT_MAX_AGE
     out: list[tuple[Any, ...]] = []
     for pid, ml_status, state, unmeasurable, image, name, enabled, captured in snaps:
         if (ml_status != "no_data" or state not in _NO_IGUAL or unmeasurable is not None
-                or captured < still_measured or pid not in searched):
+                or captured < still_measured or pid not in searched or pid in discarded):
             continue
         if pid in lensed and not _due(*lensed[pid], now):
             continue
