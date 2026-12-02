@@ -252,8 +252,6 @@ export interface SnapshotQuery {
   // tiene que haber un idéntico (cualquiera de ellas).
   source?: string | null;
   igualIn?: string[];
-  // Solo los descartados («Descartar»); sin esto, los descartados no se ven.
-  discarded?: boolean;
 }
 
 export type EnabledFilter = "all" | "enabled" | "disabled";
@@ -272,7 +270,6 @@ export async function getPriceMonitorSnapshots(query: SnapshotQuery): Promise<Pr
   if (query.review) params.set("review", query.review);
   if (query.source) params.set("source", query.source);
   if (query.igualIn && query.igualIn.length > 0) params.set("igual_in", query.igualIn.join(","));
-  if (query.discarded) params.set("discarded", "true");
   return asJson<PriceMonitorSnapshotsResponse>(await apiFetch("/api/price-monitor/snapshots?" + params));
 }
 
@@ -394,43 +391,6 @@ export async function undoFeedback(productId: string, mlId: string): Promise<Und
       { method: "DELETE" },
     ),
   );
-}
-
-// «Descartar»: saca el producto del semáforo (no se mide, no se busca, Hugo no lo activa solo). «Volver a medir» lo deshace.
-export async function discardProduct(productId: string, reason: string): Promise<void> {
-  await asJson(
-    await apiFetch(`/api/price-monitor/products/${encodeURIComponent(productId)}/discard`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ reason: reason.trim() || null }),
-    }),
-  );
-}
-
-export async function undiscardProduct(productId: string): Promise<void> {
-  await asJson(
-    await apiFetch(`/api/price-monitor/products/${encodeURIComponent(productId)}/discard`, { method: "DELETE" }),
-  );
-}
-
-// «Reverificar» (admin): UNA búsqueda de ML con Apify para este producto ya; el color se recalcula en ~1-2 min.
-export async function reverifyProduct(productId: string): Promise<void> {
-  await asJson(
-    await apiFetch(`/api/price-monitor/products/${encodeURIComponent(productId)}/reverify`, { method: "POST" }),
-  );
-}
-
-export interface ReverifyState {
-  status: "running" | "ok" | "error";
-  started: string;
-  by: string;
-  reason?: string;
-  color?: string;
-  results?: number;
-}
-
-export async function getReverifyStates(): Promise<Record<string, ReverifyState>> {
-  return (await asJson<{ items: Record<string, ReverifyState> }>(await apiFetch("/api/price-monitor/reverify"))).items;
 }
 
 export async function getPriceMonitorSummary(): Promise<PriceMonitorSummary> {

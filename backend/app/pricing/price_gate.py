@@ -71,7 +71,7 @@ from app.db.models import (
     PriceReviewItem,
 )
 from app.db.session import engine
-from app.pricing import daily_budget, descartes, semaforo
+from app.pricing import daily_budget, semaforo
 from app.pricing import price_review as pr
 from app.pricing import semaforo_aprende as learn
 from app.pricing import semaforo_correcciones as corr
@@ -454,8 +454,8 @@ async def _process_run(run_id: int, *, now: datetime | None, client: Any, immedi
             return counts
     if int(runtime.get("pm_gate_catalog_greens") or 0) == 1:
         try:
-            skip = {str(r.vendure_product_id) for r in rows} | await asyncio.to_thread(descartes.ids)
-            greens = await asyncio.to_thread(_catalog_greens, run_id, skip, sin_dato, now)
+            greens = await asyncio.to_thread(_catalog_greens, run_id, {str(r.vendure_product_id) for r in rows},
+                                             sin_dato, now)
         except Exception as exc:  # noqa: BLE001
             log.warning("portón #%s: no se pudieron leer los verdes apagados (%s)", run_id, error_code(exc))
             greens = []
@@ -528,8 +528,6 @@ async def _published_red(snap: MarketPriceSnapshot, run_id: int, params: pr.Revi
 async def _one(row: LuisIntake, run_id: int, params: pr.ReviewParams, rules: list[learn.Rule], now: datetime,
                client: Any, *, sin_dato: bool = False) -> str:
     pid = str(row.vendure_product_id)
-    if await asyncio.to_thread(descartes.is_discarded, pid):
-        return "descartado"                              # una persona lo sacó del semáforo: Hugo no lo toca
     with Session(engine, expire_on_commit=False) as s:
         snap = _latest_snapshot(s, pid, run_id)
         if snap is None:
