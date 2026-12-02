@@ -863,12 +863,12 @@ class Settings(EnvSettings):
     pm_llm_price_out_per_m: float = 1.60
     # Respaldo del juez del semáforo: si el principal contesta 401/402/403 (sin crédito o sin permiso), la MISMA
     # consulta va a este proveedor en el acto, sin sumar a las fallas que cortan la corrida. Vacío = sin respaldo.
-    # Precios vacíos = los del principal (solo para estimar el costo).
+    # Precios en 0 = los del principal (solo para estimar el costo; float y no None: una variable vacía no tumba el arranque).
     pm_llm_fallback_base_url: str = Field(default="", description="Base URL OpenAI-compatible del juez de respaldo")
     pm_llm_fallback_api_key: str = Field(default="", description="API key del juez de respaldo")
     pm_llm_fallback_model: str = ""
-    pm_llm_fallback_price_in_per_m: float | None = None
-    pm_llm_fallback_price_out_per_m: float | None = None
+    pm_llm_fallback_price_in_per_m: float = Field(default=0.0, ge=0)
+    pm_llm_fallback_price_out_per_m: float = Field(default=0.0, ge=0)
     # Campos extra (objeto JSON) que se suman al body de cada llamada. Vacío =
     # el default según el host de PM_LLM_BASE_URL (MiMo y Qwen: pensamiento
     # apagado); "{}" = no mandar nada. Ver market_judge.extra_body.

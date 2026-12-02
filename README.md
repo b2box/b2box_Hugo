@@ -1478,7 +1478,7 @@ juez queda apagado); el cliente no reintenta solo y es uno por corrida.
 **Respaldo** (opcional, vacío = sin respaldo): `PM_LLM_FALLBACK_BASE_URL`,
 `PM_LLM_FALLBACK_API_KEY`, `PM_LLM_FALLBACK_MODEL` (los tres, y la base
 `https://`) y, para el costo, `PM_LLM_FALLBACK_PRICE_IN_PER_M` /
-`PM_LLM_FALLBACK_PRICE_OUT_PER_M` (vacíos = los del principal). Si el
+`PM_LLM_FALLBACK_PRICE_OUT_PER_M` (0 = los del principal). Si el
 principal contesta **401, 402 o 403** (sin crédito o sin permiso: el 23-nov
 OpenRouter dio 402 y la corrida se cortó sin IDÉNTICO), la misma consulta
 (mismos mensajes y fotos, con el modelo y el `extra_body` por default del

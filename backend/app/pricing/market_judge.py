@@ -663,10 +663,8 @@ async def judge(
             log.warning("Juez LLM: el principal contestó %s, la consulta va al respaldo", error_summary(exc))
             response = await _ask_fallback(request, fb_host)
             host, model = fb_host, s.pm_llm_fallback_model.strip()
-            if s.pm_llm_fallback_price_in_per_m is not None:
-                price_in = s.pm_llm_fallback_price_in_per_m
-            if s.pm_llm_fallback_price_out_per_m is not None:
-                price_out = s.pm_llm_fallback_price_out_per_m
+            price_in = s.pm_llm_fallback_price_in_per_m or price_in
+            price_out = s.pm_llm_fallback_price_out_per_m or price_out
     except Exception as exc:  # noqa: BLE001  (timeout, 4xx/5xx, red, 429 tras los reintentos)
         summary = error_summary(exc)
         # El log (no la DB) sigue diciendo el mensaje de un timeout o de la red.
