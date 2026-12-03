@@ -328,6 +328,8 @@ export interface PriceMonitorSnapshot {
   match_state?: MatchState | null;
   // Color ESTIMADO por la mediana de los similares (solo si no hay idéntico). No es el color real.
   estimated_color?: SemaforoColor | null;
+  // Buscado en ML y nadie lo vende igual ni parecido: se muestra y se cuenta como verde.
+  sin_competencia?: boolean;
   estimated_margin_pct?: number | null;
   estimated_median_cents?: number | null;
   estimated_listing_count?: number;

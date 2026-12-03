@@ -111,10 +111,11 @@ def test_each_product_has_its_state_and_only_similars_have_an_estimated_color(cl
     assert two["est_margin_pct"] is None and two["ml_median_cents"] is None       # el real, vacío
 
 
-def test_the_real_color_chips_do_not_change_and_the_estimated_ones_are_separate(client):
+def test_the_color_chips_count_the_estimate_when_there_is_no_real_color(client):
     _seed()
     body = _get(client).json()
-    assert body["colors"] == {"verde": 1, "amarillo": 0, "rojo": 0, "sin_dato": 5, "no_medible": 0}   # solo lo real
+    # Dic-2026: sin color real, el chip cuenta el estimado (lo que ML buscó no queda gris); el guardado no cambia.
+    assert body["colors"] == {"verde": 2, "amarillo": 1, "rojo": 1, "sin_dato": 2, "no_medible": 0}
     assert body["estimated_colors"] == {"verde": 1, "amarillo": 1, "rojo": 1}
     assert body["states"] == {"igual": 1, "solo_similar": 3, "solo_diferente": 1, "ninguno": 1}
 

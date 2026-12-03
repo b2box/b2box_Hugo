@@ -279,7 +279,7 @@ async def test_with_the_ml_judge_off_the_stores_do_not_use_theirs_even_with_a_ca
 
 API_GOLDEN = json.loads((Path(__file__).parent / "golden" / "semaforo_origin_main_77645f9_api_qa2.json").read_text())
 NEW_ITEM_KEYS = {"discarded", "cells", "stores", "cheapest_outside", "price_basis", "ml_variant", "web_via", "unmeasurable",
-                 "data_at", "review_flag", "recalc"}
+                 "data_at", "review_flag", "recalc", "sin_competencia"}
 NEW_LIST_KEYS = {"sources", "stores_affect_color", "para_confirmar", "descartados"}
 # failures / skipped / cut: dentro de `llm`, lo que el juez no contestó o no consultó (fix/semaforo-sin-dato).
 NEW_RUN_KEYS = {"sources", "variants", "oficina", "failures", "skipped", "cut"}
@@ -349,7 +349,7 @@ async def test_the_dashboard_api_serves_every_old_key_with_the_same_value_stores
                     _assert_old_keys_equal(value, new[key], f"{path}.{key}", set())
         else:
             _assert_old_keys_equal(old["body"], new, path, {"price_basis", "ml_variant", "web_via", "unmeasurable",
-                                                             "data_at", "review_flag", "recalc"}, deep=True)
+                                                             "data_at", "review_flag", "recalc", "sin_competencia"}, deep=True)
     if stores == "prendidas_sin_identicos":
         items = client.get("/api/price-monitor/snapshots?page_size=200").json()["items"]
         assert all(i["price_basis"] == "ml" for i in items) and any(i["stores"] for i in items)
