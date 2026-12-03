@@ -207,7 +207,7 @@ def _match_condition(match: str) -> list[Any]:
     if match == "solo_diferente":
         return [no_igual, MarketPriceSnapshot.similar_count == 0, MarketPriceSnapshot.other_count > 0]
     if match == "para_confirmar":
-        return [no_igual, MarketPriceSnapshot.similar_count > 0, *_color_condition(SIN_DATO),
+        return [no_igual, MarketPriceSnapshot.similar_count > 0, MarketPriceSnapshot.color == SIN_DATO, MarketPriceSnapshot.unmeasurable.is_(None),  # type: ignore[union-attr]
                 or_(and_(MarketPriceSnapshot.name_score_max >= TO_CONFIRM_NAME_MIN,  # type: ignore[operator]
                          MarketPriceSnapshot.image_score_max >= TO_CONFIRM_IMAGE_MIN),  # type: ignore[operator]
                     # similar_listings es JSON en texto: el valor entre comillas no choca con un título.
@@ -217,17 +217,39 @@ def _match_condition(match: str) -> list[Any]:
             MarketPriceSnapshot.similar_count == 0, MarketPriceSnapshot.other_count == 0]
 
 
+def _no_competition() -> Any:
+    """SQL de `price_monitor.no_competition`: buscado en ML, sin idéntico ni parecido → verde «sin competencia»."""
+    m = MarketPriceSnapshot
+    return and_(m.color == SIN_DATO, m.ml_status == "no_data", m.unmeasurable.is_(None),  # type: ignore[union-attr]
+                m.web_state == "ok", func.coalesce(m.similar_count, 0) == 0,
+                m.estimated_color.is_(None),  # type: ignore[union-attr]
+                m.match_state.in_((price_monitor.STATE_DIFFERENT, price_monitor.STATE_NONE)))  # type: ignore[union-attr]
+
+
+def _shown_color() -> Any:
+    """El color que se MUESTRA y se cuenta en los chips (pedido del usuario, dic-2026: que lo buscado no quede gris):
+    el real; sin real, el estimado por los parecidos; sin parecidos, verde «sin competencia». El guardado no cambia."""
+    m = MarketPriceSnapshot
+    return case(
+        (m.color != SIN_DATO, m.color),
+        (m.unmeasurable.is_not(None), SIN_DATO),  # type: ignore[union-attr]
+        (and_(m.ml_status != "ok", m.estimated_color.is_not(None)), m.estimated_color),  # type: ignore[union-attr]
+        (_no_competition(), "verde"),
+        else_=SIN_DATO,
+    )
+
+
 def _color_condition(color: str) -> list[Any]:
     """Condiciones SQL del filtro `color` (ver COLOR_FILTERS)."""
     if color == NO_MEDIBLE:
         return [MarketPriceSnapshot.color == SIN_DATO,
                 MarketPriceSnapshot.unmeasurable.is_not(None)]  # type: ignore[union-attr]
     if color == SIN_DATO:
-        return [MarketPriceSnapshot.color == SIN_DATO,
+        return [_shown_color() == SIN_DATO,
                 MarketPriceSnapshot.unmeasurable.is_(None)]  # type: ignore[union-attr]
     if color == VERIFICADO:
         return [MarketPriceSnapshot.color.in_(("verde", "amarillo", "rojo"))]  # type: ignore[attr-defined]
-    return [MarketPriceSnapshot.color == color]
+    return [_shown_color() == color]
 
 
 def _scope_conditions(enabled: str, match: str | None, origin: str | None,
@@ -382,10 +404,11 @@ async def list_snapshots(
         .offset(page * page_size)
         .limit(page_size)
     ).all()
+    shown = _shown_color()
     colors = dict(session.exec(
-        select(MarketPriceSnapshot.color, func.count(MarketPriceSnapshot.id))  # type: ignore[arg-type]
+        select(shown, func.count(MarketPriceSnapshot.id))  # type: ignore[arg-type]
         .where(MarketPriceSnapshot.run_id == run_id, *scope)
-        .group_by(MarketPriceSnapshot.color)
+        .group_by(shown)
     ).all())
     # "No medible" sale de "Sin dato": son sin_dato en la base, pero no hay nada que medir.
     no_medible = int(session.exec(

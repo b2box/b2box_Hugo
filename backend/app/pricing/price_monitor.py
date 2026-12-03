@@ -1994,6 +1994,15 @@ def derived_state(snap: MarketPriceSnapshot) -> str | None:
     return None
 
 
+def no_competition(snap: MarketPriceSnapshot) -> bool:
+    """ML se buscó (`web_state` ok) y no hay nada idéntico ni parecido: nadie lo vende igual. Se muestra y se cuenta como
+    VERDE «sin competencia en ML» (pedido del usuario, dic-2026). El color guardado sigue `sin_dato`: el portón y los
+    verdes acumulados no cambian (lo activa `pm_gate_sin_dato`) y la búsqueda lo vuelve a mirar."""
+    return (snap.color == semaforo.SIN_DATO and snap.ml_status == NO_DATA and not snap.unmeasurable
+            and snap.web_state == "ok" and not snap.similar_count and snap.estimated_color is None
+            and snap.match_state in (STATE_DIFFERENT, STATE_NONE))
+
+
 def snapshot_to_dict(snap: MarketPriceSnapshot) -> dict[str, Any]:
     matched = _sanitized_listings(snap.matched_listings)
     similar = _sanitized_listings(snap.similar_listings)
@@ -2055,6 +2064,7 @@ def snapshot_to_dict(snap: MarketPriceSnapshot) -> dict[str, Any]:
         "shipping_cents": snap.shipping_cents,
         "est_margin_pct": snap.est_margin_pct,
         "color": snap.color,
+        "sin_competencia": no_competition(snap),
         "prev_color": snap.prev_color,
         # De qué precios sale el color: ml | ml+tiendas | tiendas.
         "price_basis": snap.price_basis or "ml",

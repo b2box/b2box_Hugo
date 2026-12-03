@@ -58,7 +58,7 @@ ADDED_BY_THIS_BRANCH = {"ml_variant", "variant_stats", "web_via", "oficina_fresh
                         "unmeasurable", "n_no_medible",
                         "data_at", "review_flag", "review_at", "review_summary", "n_flipped",
                         "recalc_at", "recalc_before", "recalc_flag"}
-NEW_ITEM_KEYS = {"ml_variant", "web_via", "unmeasurable", "data_at", "review_flag", "recalc", "discarded"}
+NEW_ITEM_KEYS = {"ml_variant", "web_via", "unmeasurable", "data_at", "review_flag", "recalc", "discarded", "sin_competencia"}
 NEW_RUN_KEYS = {"variants", "oficina", "failures", "skipped", "cut"}
 NEW_SUMMARY_KEYS = {"oficina"}
 # Contador de «Para confirmar» en la lista de snapshots.

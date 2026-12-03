@@ -874,6 +874,14 @@ function ColorCell({ s }: { s: PriceMonitorSnapshot }) {
   // Color real: de ML o, si las tiendas cuentan y no hay idéntico en ML, de las tiendas.
   if (s.ml_status === "ok" || s.price_basis === "tiendas") return <ColorDot color={s.color} />;
   if (isEstimated(s)) return <EstimatedDot color={s.estimated_color!} />;
+  if (s.sin_competencia) {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs font-medium"
+        title="Se buscó en ML y nadie lo vende igual ni parecido: cuenta como verde (sin competencia)">
+        <ColorDot color="verde" /> sin competencia en ML
+      </span>
+    );
+  }
   if (s.unmeasurable) {
     return (
       <Badge variant="outline" title="No se puede medir tal como está cargado en Vendure: no cuenta como «Sin dato»">
