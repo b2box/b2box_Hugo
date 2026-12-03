@@ -1581,13 +1581,19 @@ async def restore_duplicates(
     skipped_prohibido: list[str] = []
     skipped_sin_nombre: list[str] = []
     skipped_sin_lista: list[str] = []
+    skipped_descartado: list[str] = []
     failed: list[dict[str, str]] = []
-    from app.pricing import price_review_actions
+    from app.pricing import descartes, price_review_actions
 
+    discarded = descartes.ids()
     for pid in unique_ids:
         # 1) Si tenemos registro explícito de que estaba disabled, lo respetamos
         if before_state[pid] is False:
             skipped_was_disabled.append(pid)
+            continue
+        # Lo que una persona descartó del semáforo (dado de baja) no se prende en masa.
+        if pid in discarded:
+            skipped_descartado.append(pid)
             continue
 
         try:
@@ -1629,6 +1635,7 @@ async def restore_duplicates(
             f"{len(skipped_prohibido)} frenados por la lista de lo que no vendemos, "
             f"{len(skipped_sin_nombre)} sin nombre que mirar, "
             f"{len(skipped_sin_lista)} sin lista completa, "
+            f"{len(skipped_descartado)} descartados del semáforo, "
             f"{len(failed)} fallaron."
         ),
     ))
@@ -1642,6 +1649,7 @@ async def restore_duplicates(
         "skipped_prohibido": len(skipped_prohibido),
         "skipped_sin_nombre": len(skipped_sin_nombre),
         "skipped_sin_lista": len(skipped_sin_lista),
+        "skipped_descartado": len(skipped_descartado),
         "failed": len(failed),
         "failed_details": failed[:10],
     }

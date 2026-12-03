@@ -74,6 +74,7 @@ from app import prohibidos, runtime
 from app.clock import utcnow
 from app.db.models import AuditLog, LuisIntake, PriceReviewEvent, PriceReviewItem, ProhibidoAnulado
 from app.db.session import engine
+from app.pricing import descartes
 from app.pricing import price_review as pr
 from app.pricing.price_review_digest import clean
 from app.pricing.safe_error import error_code
@@ -405,6 +406,9 @@ async def act(item_id: int, action: str, actor: str, *, expected_state: str, mot
         raise _state_changed(item)
     if action != DESHACER and _mode() == 0:
         raise ActionError(409, "modo_sombra", "La bandeja está en modo sombra: las decisiones están frenadas.", item)
+    if action in (ACTIVAR_AUTO, REACTIVAR_AUTO) and descartes.is_discarded(item.product_id):
+        # Una persona lo sacó del semáforo («Descartar»): Hugo no lo prende solo por ningún camino.
+        raise ActionError(409, "descartado", "El producto está descartado del semáforo: Hugo no lo activa solo.", item)
     now = utcnow()
     if action == DESHACER:
         mv, code = _plan_undo(item, now), "revertido"
@@ -560,6 +564,10 @@ async def _apply(item: PriceReviewItem, mv: _Move, actor: str, client: VendureCl
             raise _not_sold(item, mv, actor, *banned)
     if not _still_pending(item, mv):
         raise _state_changed(_load(int(item.id))[0])  # type: ignore[arg-type]
+    if target and mv.action in (ACTIVAR_AUTO, REACTIVAR_AUTO) and descartes.is_discarded(item.product_id):
+        # Lo descartaron mientras se leía Vendure: no se escribe y la ficha vuelve a como estaba.
+        _undo_move(item, mv, actor, "reactivar_a_mano", "descartado", text="No se activó: descartado del semáforo.")
+        raise ActionError(409, "descartado", "El producto está descartado del semáforo: Hugo no lo activa solo.", item)
     try:
         async with asyncio.timeout_at(deadline):
             got = await client.set_enabled(item.product_id, target)
