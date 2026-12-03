@@ -1,14 +1,19 @@
 import { Fragment, useEffect, useId, useState, type ReactNode } from "react";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  discardProduct,
   getPriceMonitorHistory,
   getPriceMonitorSnapshots,
   getPriceMonitorSummary,
+  getReverifyStates,
   markNotTheSame,
   markTheSame,
+  reverifyProduct,
   runPriceMonitor,
+  undiscardProduct,
   undoFeedback,
   type EnabledFilter,
+  type ReverifyState,
   type EstimatedFilter,
   type MatchFilter,
 } from "../api";
@@ -329,6 +334,8 @@ export default function SemaforoView({ initialReview = null }: { initialReview?:
   // Por fuente (Mercado Libre, Gadnic, Casa Perfecta…): "tiene algo de" y "tiene idéntico en".
   const [source, setSource] = useState<string | null>(null);
   const [igualIn, setIgualIn] = useState<string[]>([]);
+  // «Descartados»: los que una persona sacó del semáforo (fuera de todo lo demás).
+  const [discarded, setDiscarded] = useState(false);
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -346,10 +353,11 @@ export default function SemaforoView({ initialReview = null }: { initialReview?:
   const running = summaryQ.data?.running ?? false;
 
   const snapsQ = useQuery({
-    queryKey: ["pm-snapshots", color, page, debounced, enabled, match, origin, estimated, review, source, igualIn],
+    queryKey: ["pm-snapshots", color, page, debounced, enabled, match, origin, estimated, review, source, igualIn, discarded],
     queryFn: () =>
       getPriceMonitorSnapshots({
         page, pageSize: PAGE_SIZE, color, q: debounced, enabled, match, origin, estimated, review, source, igualIn,
+        discarded,
       }),
     placeholderData: keepPreviousData,
     // Mientras corre, la tabla de la corrida en curso va creciendo.
@@ -358,6 +366,23 @@ export default function SemaforoView({ initialReview = null }: { initialReview?:
     // (solo esta tabla; el resto del dashboard no re-pide al volver).
     refetchOnWindowFocus: true,
   });
+
+  // Reverificaciones: mientras alguna está en curso se pregunta cada 3 s; al terminar, la tabla se vuelve a pedir.
+  const [reverifyPolling, setReverifyPolling] = useState(false);
+  const reverifyQ = useQuery({
+    queryKey: ["pm-reverify"],
+    queryFn: getReverifyStates,
+    refetchInterval: reverifyPolling ? 3_000 : false,
+  });
+  const reverifyStates = reverifyQ.data ?? {};
+  const anyReverifying = Object.values(reverifyStates).some((st) => st.status === "running");
+  useEffect(() => {
+    if (reverifyPolling && !anyReverifying) {
+      qc.invalidateQueries({ queryKey: ["pm-snapshots"] });
+      qc.invalidateQueries({ queryKey: ["pm-summary"] });
+    }
+    setReverifyPolling(anyReverifying);
+  }, [anyReverifying, reverifyPolling, qc]);
 
   const data = snapsQ.data;
   const items = data?.items ?? [];
@@ -517,6 +542,19 @@ export default function SemaforoView({ initialReview = null }: { initialReview?:
             Para confirmar <span className="num-tabular">{nfmt(data?.para_confirmar ?? 0)}</span>
           </FilterChip>
         )}
+        {((data?.descartados ?? 0) > 0 || discarded) && (
+          <FilterChip
+            active={discarded}
+            onClick={() => {
+              setDiscarded(!discarded);
+              resetView();
+            }}
+            className="border-dashed text-muted-foreground"
+          >
+            <span title="Los que alguien sacó del semáforo y están apagados: no se miden ni se buscan, y Hugo no los activa">Descartados</span>{" "}
+            <span className="num-tabular">{nfmt(data?.descartados ?? 0)}</span>
+          </FilterChip>
+        )}
         <div className="relative ml-auto w-full sm:w-64">
           <IconSearch className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
           <Input
@@ -640,6 +678,11 @@ export default function SemaforoView({ initialReview = null }: { initialReview?:
                 <Fragment key={s.id}>
                   <SnapshotRow
                     s={s}
+                    reverify={reverifyStates[s.product.id]}
+                    onReverifyStarted={() => {
+                      setReverifyPolling(true);
+                      reverifyQ.refetch();
+                    }}
                     storeSources={storeSources}
                     expanded={expanded === s.product.id}
                     onToggle={() => setExpanded(expanded === s.product.id ? null : s.product.id)}
@@ -864,11 +907,15 @@ function VerifiedMark({ s }: { s: PriceMonitorSnapshot }) {
 
 function SnapshotRow({
   s,
+  reverify,
+  onReverifyStarted,
   storeSources,
   expanded,
   onToggle,
 }: {
   s: PriceMonitorSnapshot;
+  reverify: ReverifyState | undefined;
+  onReverifyStarted: () => void;
   storeSources: SourceMeta[];
   expanded: boolean;
   onToggle: () => void;
@@ -891,6 +938,7 @@ function SnapshotRow({
             </span>
           </span>
         </button>
+        <RowActions s={s} reverify={reverify} onReverifyStarted={onReverifyStarted} />
       </td>
       <td className="px-3 py-2 whitespace-nowrap">
         <ColorCell s={s} />
@@ -1153,6 +1201,100 @@ type Pending = {
 // link, de dónde salió y el motivo. "No es el mismo" sobre un idéntico y "No tiene nada que
 // ver" sobre un similar (los dos piden el motivo); "Es el mismo" sobre un similar o un
 // diferente (pide confirmación). Todo se puede deshacer.
+// «Reverificar» (busca ya en ML con Apify) y «Descartar» / «Volver a medir», debajo del nombre del producto.
+function RowActions({
+  s,
+  reverify,
+  onReverifyStarted,
+}: {
+  s: PriceMonitorSnapshot;
+  reverify: ReverifyState | undefined;
+  onReverifyStarted: () => void;
+}) {
+  const qc = useQueryClient();
+  const [asking, setAsking] = useState(false);
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const checking = reverify?.status === "running";
+
+  async function run(action: () => Promise<void>, after?: () => void) {
+    setBusy(true);
+    setError(null);
+    try {
+      await action();
+      after?.();
+      await qc.invalidateQueries({ queryKey: ["pm-snapshots"] });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "No se pudo");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (s.discarded) {
+    return (
+      <div className="mt-1.5 text-[11px] text-muted-foreground space-y-1">
+        {s.product.enabled && (
+          <Badge variant="warning" title="Lo descartaron, pero está publicado en Vendure: se sigue midiendo y Hugo no lo activa solo">
+            descartado pero publicado
+          </Badge>
+        )}
+        <span className="block">
+          Descartado{s.discarded.by ? ` por ${s.discarded.by}` : ""} · {fmtTime(s.discarded.at)}
+          {s.discarded.reason ? ` · ${s.discarded.reason}` : ""}
+        </span>
+        <Button variant="secondary" size="sm" className="h-6 px-2 text-[11px]" disabled={busy}
+                onClick={() => run(() => undiscardProduct(s.product.id))}>
+          Volver a medir
+        </Button>
+        {error && <span className="block text-destructive">{error}</span>}
+      </div>
+    );
+  }
+
+  return (
+    <div className="mt-1.5 text-[11px] space-y-1">
+      <div className="flex gap-1.5">
+        <Button variant="secondary" size="sm" className="h-6 px-2 text-[11px]" disabled={busy || checking}
+                title="Busca este producto en Mercado Libre ahora (una búsqueda paga de Apify) y recalcula el color"
+                onClick={() => run(() => reverifyProduct(s.product.id), onReverifyStarted)}>
+          {checking ? "Verificando…" : "Reverificar"}
+        </Button>
+        {!asking && (
+          <Button variant="destructive" size="sm" className="h-6 px-2 text-[11px]" disabled={busy}
+                  title="Sacarlo del semáforo: no se mide, no se busca y Hugo no lo activa"
+                  onClick={() => setAsking(true)}>
+            Descartar
+          </Button>
+        )}
+      </div>
+      {asking && (
+        <div className="flex gap-1.5 items-center">
+          <Input value={reason} maxLength={200} onChange={(e) => setReason(e.target.value)} disabled={busy}
+                 aria-label="Motivo" placeholder="Motivo (opcional)" className="h-6 text-[11px] w-40" autoFocus />
+          <Button variant="destructive" size="sm" className="h-6 px-2 text-[11px]" disabled={busy}
+                  onClick={() => run(() => discardProduct(s.product.id, reason), () => setAsking(false))}>
+            {busy ? "Guardando…" : "Confirmar"}
+          </Button>
+          <Button variant="ghost" size="sm" className="h-6 px-2 text-[11px]" disabled={busy}
+                  onClick={() => setAsking(false)}>
+            Cancelar
+          </Button>
+        </div>
+      )}
+      {reverify?.status === "ok" && (
+        <span className="block text-success">
+          Reverificado: {reverify.color ? COLOR_META[reverify.color as ColorFilter]?.label ?? reverify.color : "listo"}
+          {reverify.results != null && ` · ${reverify.results} publicaciones`}
+        </span>
+      )}
+      {reverify?.status === "error" && <span className="block text-warning">{reverify.reason}</span>}
+      {error && <span className="block text-destructive">{error}</span>}
+    </div>
+  );
+}
+
 export function ListingsPanel({ s, onChanged }: { s: PriceMonitorSnapshot; onChanged?: () => void }) {
   const qc = useQueryClient();
   const [busy, setBusy] = useState<string | null>(null);

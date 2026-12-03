@@ -297,6 +297,8 @@ export interface OurSpecs {
 
 export interface PriceMonitorSnapshot {
   id: number;
+  // Solo con el filtro «Descartados»: quién lo descartó, cuándo y por qué.
+  discarded?: { by: string | null; at: string; reason: string | null } | null;
   run_id: number;
   product: {
     id: string;
@@ -391,6 +393,8 @@ export interface PriceMonitorSnapshotsResponse {
   states?: Partial<Record<"igual" | "solo_similar" | "solo_diferente" | "ninguno", number>>;
   // Sin dato con un similar que conviene que mire una persona («Es el mismo»).
   para_confirmar?: number;
+  // Productos que una persona sacó del semáforo («Descartar»): no cuentan en ningún otro chip.
+  descartados?: number;
   // Las columnas de fuente de la tabla: Mercado Libre y las tiendas activas.
   sources?: SourceMeta[];
   // ¿Las tiendas cuentan para el color? (ajuste «Tiendas cuentan para el color»)

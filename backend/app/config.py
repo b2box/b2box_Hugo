@@ -323,6 +323,8 @@ class Settings(EnvSettings):
     )
     apify_meli_search_enabled: int = 0
     apify_meli_search_daily_max: int = 200
+    # «Reverificar» del semáforo: búsquedas a mano por día (UTC). Cupo propio ADEMÁS del de la noche. Runtime.
+    pm_reverify_daily_max: int = 50
     # Días mínimos entre dos búsquedas con Apify del mismo producto (cualquier estado y grupo de la cola:
     # rojos, variantes, Lens). Runtime. 0 = sin tope (el comportamiento de antes).
     apify_meli_search_min_days: int = 15
