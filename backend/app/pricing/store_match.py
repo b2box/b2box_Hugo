@@ -915,15 +915,23 @@ def _after_label(session: Session, m: StoreMatch) -> None:
 
 
 def prune(retention_days: int) -> dict[str, int]:
-    """Borra las coincidencias de corridas que ya no tienen snapshots (la poda del semáforo se los saca),
-    lo que quedó de tiendas que ya no existen y los productos de tienda que hace más de 90 días que no
-    figuran en el sitemap (cuenta desde la última lectura o, si nunca se leyó, desde que se descubrió)."""
+    """Deja solo las coincidencias del ÚLTIMO snapshot de cada producto y las de la corrida en curso (las de
+    corridas viejas no las muestra nadie y llenaron la base: 1,8 M filas, 963 MB, dic-2026); borra lo que
+    quedó de tiendas que ya no existen y los productos de tienda que hace más de 90 días que no figuran en
+    el sitemap (cuenta desde la última lectura o, si nunca se leyó, desde que se descubrió)."""
     out = {"matches": 0, "items": 0}
     existing = select(MarketStore.id)
     with Session(engine) as s:
         if retention_days > 0:
-            live = select(MarketPriceSnapshot.run_id).distinct()
-            out["matches"] = s.execute(delete(StoreMatch).where(StoreMatch.run_id.notin_(live))).rowcount or 0  # type: ignore[attr-defined]
+            latest_ids = select(func.max(MarketPriceSnapshot.id)).group_by(MarketPriceSnapshot.product_id)
+            is_latest = exists().where(
+                MarketPriceSnapshot.id.in_(latest_ids),  # type: ignore[union-attr]
+                MarketPriceSnapshot.run_id == StoreMatch.run_id,
+                MarketPriceSnapshot.product_id == StoreMatch.product_id,
+            )
+            open_runs = select(PriceMonitorRun.id).where(PriceMonitorRun.status == "running")
+            out["matches"] = s.execute(delete(StoreMatch).where(
+                ~is_latest, StoreMatch.run_id.notin_(open_runs))).rowcount or 0  # type: ignore[attr-defined]
         out["matches"] += s.execute(delete(StoreMatch).where(StoreMatch.store_id.notin_(existing))).rowcount or 0  # type: ignore[attr-defined]
         out["items"] = s.execute(delete(StoreCatalogItem).where(StoreCatalogItem.store_id.notin_(existing))).rowcount or 0  # type: ignore[attr-defined]
         out["items"] += s.execute(delete(StoreCatalogItem).where(
