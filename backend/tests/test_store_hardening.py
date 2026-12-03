@@ -495,3 +495,26 @@ async def test_gadnic_own_brand_is_generic_so_a_rules_confirmed_gadnic_item_is_i
     entry = store_match.CatalogEntry(1, f"{fx.GD}/x", "Microfono", 9_000, False, "", None, "Gadnic", 5)
     other = store_match.CatalogEntry(2, f"{fx.GD}/y", "Microfono", 9_000, False, "", None, "Stanley", 5)
     assert store_match._candidate(info, entry).brand == "" and store_match._candidate(info, other).brand == "Stanley"
+
+
+def test_prune_keeps_only_the_store_matches_of_the_latest_snapshot_and_the_open_run(store_db):
+    """Dic-2026: store_match guardaba los candidatos de cada corrida 180 días y llenó la base."""
+    from app.db.models import MarketPriceSnapshot, PriceMonitorRun
+
+    store_catalog.seed_default_stores()
+    with Session(engine) as s:
+        gd = int(s.exec(select(MarketStore.id).where(MarketStore.name == "Gadnic")).one())
+        for rid, status in ((1, "ok"), (2, "ok"), (3, "running")):
+            s.add(PriceMonitorRun(id=rid, status=status, mode=0, trigger="cron"))
+        s.flush()
+        s.add(MarketPriceSnapshot(run_id=1, product_id="A"))
+        s.add(MarketPriceSnapshot(run_id=2, product_id="A"))
+        s.add(MarketPriceSnapshot(run_id=1, product_id="B"))  # B no se midió en la 2: queda la 1
+        for rid, pid, item in ((1, "A", 1), (2, "A", 2), (1, "B", 3), (2, "C", 4), (3, "A", 5)):
+            s.add(StoreMatch(run_id=rid, product_id=pid, store_id=gd, item_id=item,
+                             category="igual", auto_category="igual"))
+        s.commit()
+    out = store_match.prune(180)
+    with Session(engine) as s:
+        left = {(m.run_id, m.product_id) for m in s.exec(select(StoreMatch)).all()}
+    assert left == {(2, "A"), (1, "B"), (3, "A")} and out["matches"] == 2
