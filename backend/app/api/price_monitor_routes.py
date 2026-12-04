@@ -228,13 +228,16 @@ def _no_competition() -> Any:
 
 def _shown_color() -> Any:
     """El color que se MUESTRA y se cuenta en los chips (pedido del usuario, dic-2026: que lo buscado no quede gris):
-    el real; sin real, el estimado por los parecidos; sin parecidos, verde «sin competencia». El guardado no cambia."""
+    el real; sin real, el estimado por los parecidos; sin parecidos, verde «sin competencia»; idéntico sin precio en ML,
+    verde. El guardado no cambia."""
     m = MarketPriceSnapshot
     return case(
         (m.color != SIN_DATO, m.color),
         (m.unmeasurable.is_not(None), SIN_DATO),  # type: ignore[union-attr]
         (and_(m.ml_status != "ok", m.estimated_color.is_not(None)), m.estimated_color),  # type: ignore[union-attr]
         (_no_competition(), "verde"),
+        # Idéntico en ML pero la publicación no muestra precio: también verde (pedido del usuario, 04-dic-2026).
+        (and_(m.ml_status != "ok", m.match_state == price_monitor.STATE_IGUAL_NO_PRICE), "verde"),  # type: ignore[union-attr]
         else_=SIN_DATO,
     )
 
