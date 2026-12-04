@@ -882,6 +882,14 @@ function ColorCell({ s }: { s: PriceMonitorSnapshot }) {
       </span>
     );
   }
+  if (!s.unmeasurable && stateOf(s) === "igual_sin_precio") {
+    return (
+      <span className="inline-flex items-center gap-1.5 text-xs font-medium"
+        title="Está idéntico en ML pero la publicación no muestra precio: cuenta como verde">
+        <ColorDot color="verde" /> en ML sin precio
+      </span>
+    );
+  }
   if (s.unmeasurable) {
     return (
       <Badge variant="outline" title="No se puede medir tal como está cargado en Vendure: no cuenta como «Sin dato»">

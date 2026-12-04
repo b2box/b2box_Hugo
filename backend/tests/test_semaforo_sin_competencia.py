@@ -43,3 +43,16 @@ def test_lo_buscado_sin_competencia_cuenta_verde_y_lo_parecido_su_estimado(world
     assert body["colors"]["sin_dato"] == 1 and body["colors"]["no_medible"] == 1
     flags = {i["product"]["id"]: i["sin_competencia"] for i in body["items"]}
     assert flags == {"v1": False, "dif": True, "vacio": True, "nunca": False, "par": False, "nm": False}
+
+
+def test_identico_en_ml_sin_precio_cuenta_verde(world):
+    run = w.make_run()
+    nd = dict(color="sin_dato", ml_status="no_data", prices=())
+    w.add_snap(run, "isp", web_state="ok", match_state="igual_sin_precio", **nd)
+    w.add_snap(run, "isp_nm", web_state="ok", match_state="igual_sin_precio", unmeasurable="sin_precio", **nd)
+    w.add_snap(run, "nunca", web_state="off", match_state="ninguno", **nd)
+
+    assert _ids(run, "verde") == ["isp"]
+    assert _ids(run, "sin_dato") == ["nunca"]
+    assert _ids(run, "no_medible") == ["isp_nm"]
+    assert _ids(run, "verificado") == []
