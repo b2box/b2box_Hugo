@@ -3,6 +3,8 @@ miran los productos de las colecciones de PM_ONLY_COLLECTIONS. Si Vendure no res
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 from sqlmodel import Session
 
@@ -27,10 +29,11 @@ def sections_clean():
     yield
     secciones.clear_cache()
     with Session(engine) as s:
-        row = s.get(Setting, "pm_only_sections")
-        if row is not None:
-            s.delete(row)
-            s.commit()
+        for key in ("pm_only_sections", "oficina_ml_enabled"):
+            row = s.get(Setting, key)
+            if row is not None:
+                s.delete(row)
+        s.commit()
     runtime.invalidate()
 
 
@@ -94,12 +97,46 @@ async def test_en_1_lee_las_colecciones_una_vez_y_queda_en_cache(monkeypatch):
     assert calls == [["mascotas", "hogar"]]
 
 
-async def test_si_vendure_falla_lanza_y_no_queda_en_cache(monkeypatch):
-    _collections(monkeypatch, RuntimeError("caído"))
+async def test_si_vendure_falla_lanza_y_la_falla_se_recuerda_un_minuto(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(secciones.time, "monotonic", lambda: clock[0])
+    failed = _collections(monkeypatch, RuntimeError("caído"))
     with pytest.raises(RuntimeError):
         await secciones.allowed_product_ids()
     calls = _collections(monkeypatch, {"1"})
+    clock[0] += secciones.FAILURE_TTL_S - 1
+    with pytest.raises(RuntimeError):               # re-lanza la falla recordada sin volver a preguntar
+        await secciones.allowed_product_ids()
+    assert len(failed) == 1 and calls == []
+    clock[0] += 1
     assert await secciones.allowed_product_ids() == {"1"} and len(calls) == 1
+
+
+@pytest.mark.parametrize("raw", ["", " ", ",", " , ,"])
+async def test_prendido_sin_slugs_es_error_nunca_todo_el_catalogo(monkeypatch, raw):
+    calls = _collections(monkeypatch, {"1"})
+    monkeypatch.setattr(secciones, "get_settings", lambda: SimpleNamespace(pm_only_collections=raw))
+    with pytest.raises(ValueError, match="PM_ONLY_COLLECTIONS"):
+        await secciones.allowed_product_ids()
+    assert calls == []
+
+
+async def test_colecciones_sin_productos_es_error_y_no_queda_en_cache(monkeypatch):
+    calls = _collections(monkeypatch, set())
+    for _ in range(2):
+        with pytest.raises(ValueError, match="no tienen productos"):
+            await secciones.allowed_product_ids()
+    assert len(calls) == 2
+
+
+async def test_el_paginado_tiene_tope(monkeypatch):
+    async def endless(self, query, variables, what, **kw):  # noqa: ARG001
+        return {"collection": {"productVariants": {"items": [{"productId": str(variables["skip"])}]}}}
+
+    monkeypatch.setattr(VendureClient, "_execute_with_retry", endless)
+    monkeypatch.setattr(VendureClient, "MAX_COLLECTION_PAGES", 5)
+    with pytest.raises(RuntimeError, match="5 páginas"):
+        await VendureClient().product_ids_in_collections(["mascotas"])
 
 
 # ─── El semáforo ───────────────────────────────────────────────────
@@ -137,7 +174,7 @@ def test_la_cola_deja_afuera_lo_que_no_es_de_las_secciones(env):  # noqa: F811
     pids = _snaps()
     keep = set(pids[:2])
     assert {i["product_id"] for i in oficina_ml.build_queue(50, allowed=keep)} == keep
-    assert {i["product_id"] for i in oficina_ml.build_queue(50)} == set(pids)       # sin filtro, todos
+    assert {i["product_id"] for i in oficina_ml.build_queue(50, allowed=None)} == set(pids)       # sin filtro, todos
 
 
 def test_lens_tampoco_elige_fuera_de_las_secciones(lens):  # noqa: F811
@@ -168,6 +205,14 @@ def test_la_mac_recibe_la_cola_vacia_si_no_se_leen_las_secciones(api, monkeypatc
     _collections(monkeypatch, RuntimeError("caído"))
     resp = api.get("/api/oficina/ml-queue?claim=0", headers=H)
     assert resp.status_code == 200 and resp.json()["items"] == []
+
+
+def test_con_la_mac_apagada_no_se_le_pregunta_a_vendure(api, monkeypatch):  # noqa: F811
+    _snap("1")
+    calls = _collections(monkeypatch, {"1"})
+    runtime.set_value("oficina_ml_enabled", 0)
+    resp = api.get("/api/oficina/ml-queue?claim=0", headers=H)
+    assert resp.json()["items"] == [] and calls == []
 
 
 def test_la_mac_recibe_solo_las_secciones(api, monkeypatch):  # noqa: F811

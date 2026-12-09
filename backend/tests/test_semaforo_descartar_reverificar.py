@@ -96,7 +96,7 @@ async def test_a_rejudged_green_is_no_longer_kept_and_goes_back_to_the_queue(web
     await _rejudged(webw)
     with Session(engine) as s:
         assert oficina_ml.kept_greens(s) == set()
-    assert [i["product_id"] for i in oficina_ml.build_queue(10)] == ["3"]
+    assert [i["product_id"] for i in oficina_ml.build_queue(10, allowed=None)] == ["3"]
     # Su resultado viejo vuelve a vencer por TTL: no se le sigue juzgando lo mismo cada noche.
     assert "3" not in oficina_ml.load_fresh()
 
@@ -119,7 +119,7 @@ async def test_a_new_identical_after_the_rejudge_makes_it_kept_again(webw):
     assert _latest().color == "verde"
     with Session(engine) as s:
         assert oficina_ml.kept_greens(s) == {"3"}
-    assert oficina_ml.build_queue(10) == []
+    assert oficina_ml.build_queue(10, allowed=None) == []
 
 
 async def test_a_lost_green_without_a_rejudge_is_still_rescued(webw):
@@ -247,21 +247,21 @@ def test_a_discarded_product_is_not_queued_nor_lensed(_clean_results):
         s.commit()
     _no_data_snaps("71", "72")
     _discard("71")
-    assert [i["product_id"] for i in oficina_ml.build_queue(10)] == ["72"]
+    assert [i["product_id"] for i in oficina_ml.build_queue(10, allowed=None)] == ["72"]
     with Session(engine) as s:               # uno descartado pero publicado sí se busca
         s.add(MarketPriceSnapshot(run_id=1, product_id="73", ml_status="no_data", product_name="Termo acero 73",
                                   product_enabled=True))
         s.commit()
     _discard("73")
-    assert sorted(i["product_id"] for i in oficina_ml.build_queue(10)) == ["72", "73"]
+    assert sorted(i["product_id"] for i in oficina_ml.build_queue(10, allowed=None)) == ["72", "73"]
     with Session(engine) as s:          # ya buscado por texto: candidato a Lens
         for pid in ("71", "72"):
             s.add(MlWebResult(product_id=pid, query="termo", fetched_at=utcnow().replace(microsecond=0),
                               status="empty", candidates="[]", n_candidates=0))
         s.commit()
-    assert [pid for pid, *_ in ml_lens.eligible(10)] == ["72"]
+    assert [pid for pid, *_ in ml_lens.eligible(10, allowed=None)] == ["72"]
     descartes.undo("71", None)
-    assert "71" in [i["product_id"] for i in oficina_ml.build_queue(10, now=utcnow() + timedelta(days=30))]
+    assert "71" in [i["product_id"] for i in oficina_ml.build_queue(10, now=utcnow() + timedelta(days=30), allowed=None)]
 
 
 async def test_a_discarded_green_is_not_rescued_nor_kept(webw):

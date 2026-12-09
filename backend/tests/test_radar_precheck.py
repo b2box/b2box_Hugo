@@ -93,8 +93,8 @@ def test_submit_queues_and_get_reports_pending_then_listo(client, monkeypatch):
     assert out[0] == {"ref": "L1", "estado": "pendiente"}
     assert out[1]["estado"] == "error"                       # la foto tiene que ser https pública
     # El job nocturno de Apify NO lo toma (gastaría su cupo); la Mac de la oficina sí, de respaldo.
-    assert all(not q["product_id"].startswith("pc-") for q in oficina_ml.build_queue(10, claimer="apify-x"))
-    queue = oficina_ml.build_queue(10, claimer=oficina_ml.CLAIM_OFICINA)
+    assert all(not q["product_id"].startswith("pc-") for q in oficina_ml.build_queue(10, claimer="apify-x", allowed=None))
+    queue = oficina_ml.build_queue(10, claimer=oficina_ml.CLAIM_OFICINA, allowed=None)
     assert queue and queue[0]["product_id"].startswith("pc-") and queue[0]["queries"] == ["Organizador de cocina giratorio"]
     pid = queue[0]["product_id"]
     # Llega el resultado (la Mac o Apify): ingest lo acepta aunque no sea un producto de Vendure.
@@ -111,7 +111,7 @@ def test_submit_queues_and_get_reports_pending_then_listo(client, monkeypatch):
     rep = oficina_ml.ingest([{"product_id": pid, "query": "Organizador de cocina giratorio", "status": "ok",
                               "fetched_at": utcnow().isoformat() + "Z", "candidates": cands}])
     assert rep.stored == 1, rep.as_dict()
-    assert pid not in {q["product_id"] for q in oficina_ml.build_queue(10, claimer=oficina_ml.CLAIM_OFICINA)}
+    assert pid not in {q["product_id"] for q in oficina_ml.build_queue(10, claimer=oficina_ml.CLAIM_OFICINA, allowed=None)}
 
     # Factor: 20 desgloses reales con factura/fob = 3 y cambio 200 ARS por CNY (0,14 USD × 1428,57).
     price_factor.upsert([PriceFactorSample(product_id=f"p{i}", tier_id="t", cny_unit=10.0, factura_unit_cents=600_000,
@@ -161,12 +161,12 @@ def test_queue_share_zero_or_disabled_leaves_the_queue_as_before(client):
     runtime.set_value("radar_precheck_enabled", 1)
     client.post("/radar/precheck", json={"items": [item("Q")]}, headers=AUTH)
     mac = oficina_ml.CLAIM_OFICINA
-    assert any(q["product_id"].startswith("pc-") for q in oficina_ml.build_queue(10, claimer=mac))
+    assert any(q["product_id"].startswith("pc-") for q in oficina_ml.build_queue(10, claimer=mac, allowed=None))
     runtime.set_value("radar_precheck_queue_share_pct", 0)
-    assert all(not q["product_id"].startswith("pc-") for q in oficina_ml.build_queue(10, claimer=mac))
+    assert all(not q["product_id"].startswith("pc-") for q in oficina_ml.build_queue(10, claimer=mac, allowed=None))
     runtime.set_value("radar_precheck_queue_share_pct", 30)
     runtime.set_value("radar_precheck_enabled", 0)
-    assert all(not q["product_id"].startswith("pc-") for q in oficina_ml.build_queue(10, claimer=mac))
+    assert all(not q["product_id"].startswith("pc-") for q in oficina_ml.build_queue(10, claimer=mac, allowed=None))
 
 
 def test_unknown_pc_ids_are_still_rejected_by_ingest(client):

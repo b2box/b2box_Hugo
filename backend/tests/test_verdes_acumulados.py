@@ -80,7 +80,7 @@ async def test_a_green_result_is_not_purged(webw):
 
 async def test_a_green_is_never_queued(webw):
     await _green_then_old(webw)
-    assert oficina_ml.build_queue(10) == []
+    assert oficina_ml.build_queue(10, allowed=None) == []
 
 
 async def test_a_green_that_turns_red_goes_back_to_the_normal_rules(webw):
@@ -89,7 +89,7 @@ async def test_a_green_that_turns_red_goes_back_to_the_normal_rules(webw):
     await price_monitor.run_price_monitor()
     assert _latest().color == "rojo"
     assert "3" not in oficina_ml.load_fresh()
-    assert [i["product_id"] for i in oficina_ml.build_queue(10)] == ["3"]
+    assert [i["product_id"] for i in oficina_ml.build_queue(10, allowed=None)] == ["3"]
     _purge()
     assert _results() == 0
 
@@ -98,7 +98,7 @@ async def test_with_the_setting_off_greens_expire_as_before(webw):
     await _green_then_old(webw)
     _set("pm_keep_greens", 0)
     assert oficina_ml.load_fresh() == {}
-    assert [i["product_id"] for i in oficina_ml.build_queue(10)] == ["3"]
+    assert [i["product_id"] for i in oficina_ml.build_queue(10, allowed=None)] == ["3"]
     _purge()
     assert _results() == 0
 
@@ -140,7 +140,7 @@ async def test_a_lost_green_is_restored_from_its_last_green_snapshot(webw):
     assert last.color == "verde" and last.match_origin == "oficina" and last.ml_listing_count == 3
     assert last.data_at == green_at.replace(microsecond=0), "el dato conserva su fecha: no es una búsqueda nueva"
     assert webw.web.calls == []
-    assert oficina_ml.build_queue(10) == []
+    assert oficina_ml.build_queue(10, allowed=None) == []
     assert oficina_ml.restore_greens() == 0, "idempotente"
     assert _results() == 1
     gate = price_gate.classify(last, pr.ReviewParams(), utcnow() + timedelta(days=3))
@@ -155,7 +155,7 @@ async def test_a_lost_green_whose_price_is_now_high_is_restored_as_red(webw):
     with Session(engine) as s:
         assert oficina_ml.kept_greens(s) == set()
     _age_results(OLD)                                   # el dato rescatado es viejo: vuelve a la cola de siempre
-    assert [i["product_id"] for i in oficina_ml.build_queue(10)] == ["3"]
+    assert [i["product_id"] for i in oficina_ml.build_queue(10, allowed=None)] == ["3"]
 
 
 async def test_with_the_setting_off_nothing_is_restored(webw):

@@ -10,7 +10,7 @@ IDÉNTICO. Este paso corre dentro del job de Apify (pricing/apify_ml_search.py),
      sin `google.com/goto`). Ni a Google ni a ML se le pide nada desde Hugo;
   4. del link de ML saca la consulta (el slug del título) y la guarda en `ml_lens_result`.
 
-La cola (`oficina_ml.build_queue(with_lens=True)`) ofrece esa consulta como una búsqueda más de Apify y el juez de
+La cola (`oficina_ml.build_queue(with_lens=True, allowed=...)`) ofrece esa consulta como una búsqueda más de Apify y el juez de
 siempre decide. Si ganó el IDÉNTICO, el snapshot queda con ml_variant="lens" y así se mide si Lens sirve.
 
 Seguridad: lo que vuelve del actor es de un tercero. Solo se acepta un link https (sin userinfo ni puerto) a un dominio
@@ -184,7 +184,7 @@ def _due(ran_at: datetime, status: str, now: datetime) -> bool:
 
 
 def eligible(limit: int, *, now: datetime | None = None,
-             allowed: set[str] | None = None) -> list[tuple[str, str, str]]:
+             allowed: set[str] | None) -> list[tuple[str, str, str]]:
     """(product_id, foto, nombre) de hasta `limit` productos para lensear: último snapshot vigente sin IDÉNTICO
     (`no_data` con diferente / similar / ninguno), medible, con foto pública, ya buscado por texto, y sin
     lensear (o lenseado hace 60 días; con error, 20 h). Primero los nunca lenseados (habilitados primero); después los
@@ -278,7 +278,7 @@ def _start_url(n: int) -> str:
             f"&memory={_ACTOR_MEMORY_MB}&build={_BUILD}&maxTotalChargeUsd={_max_charge(n)}")
 
 
-async def run_step(http: httpx.AsyncClient, headers: dict, *, allowed: set[str] | None = None) -> LensReport:
+async def run_step(http: httpx.AsyncClient, headers: dict, *, allowed: set[str] | None) -> LensReport:
     """El paso Lens de la noche. Nunca lanza y nunca tarda más que _STEP_DEADLINE_S (+ los abort)."""
     report = LensReport()
     if not is_enabled():
@@ -296,7 +296,7 @@ async def run_step(http: httpx.AsyncClient, headers: dict, *, allowed: set[str] 
     return report
 
 
-async def _run(http: httpx.AsyncClient, headers: dict, report: LensReport, allowed: set[str] | None = None) -> None:
+async def _run(http: httpx.AsyncClient, headers: dict, report: LensReport, allowed: set[str] | None) -> None:
     budget = daily_max()
     left = budget - await asyncio.to_thread(daily_budget.used_today, COUNTER_KEY)
     if left <= 0:

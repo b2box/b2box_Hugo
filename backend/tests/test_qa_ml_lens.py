@@ -78,7 +78,7 @@ async def test_qa_dos_pasos_lens_a_la_vez_no_pasan_el_tope(monkeypatch):
     world = World().install(monkeypatch)
     http = ams._new_client(10)
     headers = {"Authorization": f"Bearer {TOKEN}"}
-    a, b = await asyncio.gather(ml_lens.run_step(http, headers), ml_lens.run_step(http, headers))
+    a, b = await asyncio.gather(ml_lens.run_step(http, headers, allowed=None), ml_lens.run_step(http, headers, allowed=None))
     await http.aclose()
     assert sum(len(body["imageUrls"]) for _, body in world.lens_starts) == 3
     assert daily_budget.used_today(ml_lens.COUNTER_KEY) == 3
@@ -194,8 +194,8 @@ def test_qa_con_igual_nunca_hay_item_lens_aunque_tenga_una_consulta_pendiente():
     _snap("1", LONG, status="ok", state="igual", origin="oficina")
     _text("1", "la que gano", ago=timedelta(hours=13))
     _lens_row("1", ["q uno"])
-    assert all(not i.get("lens") for i in oficina_ml.build_queue(50, with_lens=True))
-    assert ml_lens.eligible(50) == []
+    assert all(not i.get("lens") for i in oficina_ml.build_queue(50, with_lens=True, allowed=None))
+    assert ml_lens.eligible(50, allowed=None) == []
 
 
 # ─── 6. Medición ───────────────────────────────────────────────────

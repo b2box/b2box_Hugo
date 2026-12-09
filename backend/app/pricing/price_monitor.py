@@ -1522,7 +1522,7 @@ async def _run(trigger: str) -> dict[str, Any] | None:
         return {"run_id": run_id, "status": status, "error": error}
 
     try:
-        result = await _evaluate_catalog(run_id, trigger, products, allowed)
+        result = await _evaluate_catalog(run_id, trigger, products, allowed=allowed)
     except Exception as exc:  # noqa: BLE001
         # Un bug no puede dejar la corrida `running` para siempre: se reintentaría
         # en cada arranque y reventaría igual. (Un reinicio del proceso NO pasa
@@ -1580,8 +1580,8 @@ def _live_review_products() -> set[str]:
         return set(s.exec(select(PriceReviewItem.open_key).where(PriceReviewItem.open_key.is_not(None))).all())  # type: ignore[union-attr]
 
 
-async def _evaluate_catalog(run_id: int, trigger: str, products: list[VendureProduct],
-                            allowed: set[str] | None = None) -> dict[str, Any]:
+async def _evaluate_catalog(run_id: int, trigger: str, products: list[VendureProduct], *,
+                            allowed: set[str] | None) -> dict[str, Any]:
     # Un id repetido en el listado de Vendure (paginado que se corre mientras
     # se lee) se evalúa una sola vez (QA bug 5).
     unique: dict[str, VendureProduct] = {}

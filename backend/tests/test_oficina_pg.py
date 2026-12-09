@@ -142,7 +142,7 @@ def test_ingest_is_idempotent_on_postgres_and_the_queue_follows(pg):
         rows = list(s.exec(select(MlWebResult)))
     assert len(rows) == 1 and rows[0].status == "ok" and rows[0].n_candidates == 2
     assert not getattr(type(rows[0]).__table__.c.fetched_at.type, "timezone", False)
-    assert [i["product_id"] for i in oficina_ml.build_queue(10)] == ["12"]             # el 11 ya está buscado
+    assert [i["product_id"] for i in oficina_ml.build_queue(10, allowed=None)] == ["12"]             # el 11 ya está buscado
     assert oficina_ml.status()["fresh_products"] == 1
 
 
@@ -175,7 +175,7 @@ def test_load_fresh_takes_the_newest_ok_or_empty_per_product(pg):
                        _res("12", [_card("MLA3")], fetched_at=_iso(-timedelta(days=8)))])
     fresh = oficina_ml.load_fresh()
     assert set(fresh) == {"11"} and [c.id for c in fresh["11"].candidates] == ["MLA2"]
-    assert [i["product_id"] for i in oficina_ml.build_queue(10)] == ["12"]             # 12 vencido; 11 buscado hace 2 h
+    assert [i["product_id"] for i in oficina_ml.build_queue(10, allowed=None)] == ["12"]             # 12 vencido; 11 buscado hace 2 h
 
 
 # ─── el semáforo de punta a punta ───────────────────────────────────────────
@@ -260,14 +260,14 @@ def test_lens_eligible_queue_and_measurement_sql_on_postgres(pg):
         s.add(MlWebResult(product_id="11", query="organizador cocina 11", status="ok",
                           fetched_at=(utcnow() - timedelta(hours=20)).replace(microsecond=0)))
         s.commit()
-    assert ml_lens.eligible(10) == [("11", "https://cdn.b2box.example/p/11.jpg", "Organizador cocina 11")]
+    assert ml_lens.eligible(10, allowed=None) == [("11", "https://cdn.b2box.example/p/11.jpg", "Organizador cocina 11")]
     ml_lens._save([MlLensResult(product_id="11", status="ok", usd=0.005,
                                 queries=json.dumps([{"q": "organizador lens bambu", "host": "mercadolibre.com.ar"}])),
                    MlLensResult(product_id="12", status="sin_links", usd=0.005)])
-    assert ml_lens.eligible(10) == []
-    lens_items = [i for i in oficina_ml.build_queue(10, with_lens=True) if i.get("lens")]
+    assert ml_lens.eligible(10, allowed=None) == []
+    lens_items = [i for i in oficina_ml.build_queue(10, with_lens=True, allowed=None) if i.get("lens")]
     assert lens_items == [{"product_id": "11", "queries": ["organizador lens bambu"], "lens": True}]
-    assert all("lens" not in i for i in oficina_ml.build_queue(10))
+    assert all("lens" not in i for i in oficina_ml.build_queue(10, allowed=None))
     # M-5: el SQL de medición del README corre en Postgres.
     measure, searches = _readme_lens_sql()
     with pg.connect() as c:

@@ -50,7 +50,7 @@ def test_c1_un_rojo_reciente_fuera_de_las_secciones_no_entra_a_la_cola(env):  # 
     pids = _snaps(2)
     run_id = _red("200")
     try:
-        assert "200" in [i["product_id"] for i in oficina_ml.build_queue(10)]          # sin filtro, el rojo va primero
+        assert "200" in [i["product_id"] for i in oficina_ml.build_queue(10, allowed=None)]          # sin filtro, el rojo va primero
         got = [i["product_id"] for i in oficina_ml.build_queue(10, allowed=set(pids))]
         assert "200" not in got and set(got) == set(pids)
     finally:
@@ -195,13 +195,13 @@ async def test_c6_quien_modifica_lo_devuelto_no_ensucia_el_cache(monkeypatch):
     assert await secciones.allowed_product_ids() == {"1"}
 
 
-async def test_c6_dos_llamadas_a_la_vez_no_revientan(monkeypatch):
+async def test_c6_dos_llamadas_a_la_vez_hacen_una_sola_lectura(monkeypatch):
     calls = _collections(monkeypatch, {"1", "2"})
     a, b = await asyncio.gather(secciones.allowed_product_ids(), secciones.allowed_product_ids())
-    assert a == b == {"1", "2"} and 1 <= len(calls) <= 2
+    assert a == b == {"1", "2"} and len(calls) == 1
 
 
-async def test_c6_una_falla_y_un_exito_a_la_vez_dejan_el_cache_bueno(monkeypatch):
+async def test_c6_la_falla_se_recuerda_un_minuto_para_los_que_llegan_a_la_vez(monkeypatch):
     runtime.set_value("pm_only_sections", 1)
     n = [0]
 
@@ -214,8 +214,11 @@ async def test_c6_una_falla_y_un_exito_a_la_vez_dejan_el_cache_bueno(monkeypatch
         return {"1"}
 
     monkeypatch.setattr(VendureClient, "product_ids_in_collections", flaky)
+    clock = [1000.0]
+    monkeypatch.setattr(secciones.time, "monotonic", lambda: clock[0])
     out = await asyncio.gather(secciones.allowed_product_ids(), secciones.allowed_product_ids(), return_exceptions=True)
-    assert isinstance(out[0], RuntimeError) and out[1] == {"1"}
+    assert all(isinstance(o, RuntimeError) for o in out) and n[0] == 1      # el segundo no le volvió a pegar
+    clock[0] += secciones.FAILURE_TTL_S
     assert await secciones.allowed_product_ids() == {"1"} and n[0] == 2
 
 
@@ -278,15 +281,17 @@ async def test_c8_slug_desconocido_frena_apify(env, monkeypatch):  # noqa: F811
     assert report.status == "stopped" and "ValueError" in report.reason and fake_apify.starts == 0
 
 
-async def test_c8_conjunto_vacio_sin_error_no_mide_ni_busca_y_queda_en_cache(world, monkeypatch):  # noqa: F811
-    """Comportamiento actual: colecciones que existen pero sin productos => el semáforo corre «ok» sin medir nada
-    (salvo fichas vivas) y el vacío queda 30 min en caché. Silencioso: ver el reporte de QA."""
+async def test_c8_conjunto_vacio_es_error_no_mide_ni_busca_y_no_queda_en_cache(world, monkeypatch):  # noqa: F811
+    """Colecciones que existen pero sin productos => la corrida falla a la vista (no un «ok» que no midió nada) y el
+    vacío no se guarda: la próxima vez se vuelve a leer."""
     calls = _collections(monkeypatch, set())
     monkeypatch.setattr(price_monitor, "_live_review_products", lambda: set())
     result = await price_monitor.run_price_monitor()
     assert _pm_snaps() == {} and world.ml.calls == []
-    assert result["status"] == "ok"
-    assert await secciones.allowed_product_ids() == set() and len(calls) == 1
+    assert result["status"] == "failed" and "no tienen productos" in result["error"]
+    with pytest.raises(ValueError):
+        await secciones.allowed_product_ids()
+    assert len(calls) == 2
 
 
 # ─── 9. Bordes del paginado ─────────────────────────────────────────
@@ -307,9 +312,8 @@ async def test_c9_paginado_en_los_bordes(monkeypatch, total, pages):
     assert got == {str(i) for i in range(total)} and len(asked) == pages
 
 
-@pytest.mark.xfail(strict=True, reason="totalItems ausente corta en la página 1 (el schema de Vendure lo da siempre: riesgo bajo)")
 async def test_c9_sin_total_items_no_se_corta_en_la_primera_pagina(monkeypatch):
-    """Si Vendure no manda totalItems (o manda 0 con items), hoy se corta en la página 1 y se pierden productos."""
+    """Si Vendure no manda totalItems se sigue hasta la página vacía: no se pierden productos."""
     async def fake(self, query, variables, what, **kw):  # noqa: ARG001
         skip = variables["skip"]
         items = [{"productId": str(i)} for i in range(skip, min(skip + 100, 150))]

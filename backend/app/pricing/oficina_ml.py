@@ -533,7 +533,7 @@ def _prune(s: Session, product_ids: set[str], now: datetime) -> None:
 
 def build_queue(limit: int, *, now: datetime | None = None, claimer: str | None = None,
                 take_stale_oficina: bool = False, with_lens: bool = False,
-                min_gap: timedelta | None = None, allowed: set[str] | None = None) -> list[dict[str, Any]]:
+                min_gap: timedelta | None = None, allowed: set[str] | None) -> list[dict[str, Any]]:
     """Qué buscar esta noche, en este orden:
 
       1. los ROJOS de la última corrida terminada (de hace 2 días o menos) cuyo precio salió de la oficina y cuyo
@@ -559,7 +559,8 @@ def build_queue(limit: int, *, now: datetime | None = None, claimer: str | None 
     Lens solo desplaza el refresco de los sin dato, que repetiría la primera variante y daría lo mismo.
 
     Los descartados del semáforo (pricing/descartes.py) que están apagados no salen nunca. Con `allowed` (los de las
-    secciones, pricing/secciones.py) solo salen esos, aunque los demás tengan snapshot vigente.
+    secciones, pricing/secciones.py) solo salen esos, aunque los demás tengan snapshot vigente; es obligatorio para que
+    ningún llamador se olvide del filtro (None = sin filtro, a propósito).
 
     Un producto sale UNA vez: si salió como rojo (1) no se repite en los otros grupos. Los verdes acumulados
     (`kept_greens`) no salen en ningún grupo: su resultado no vence y las búsquedas quedan para los que no tienen dato.
@@ -847,7 +848,7 @@ def release(claimer: str, product_ids: list[str] | None = None) -> int:
 
 
 def queue_for_oficina(limit: int, *, now: datetime | None = None, take: bool = True,
-                      allowed: set[str] | None = None) -> list[dict[str, Any]]:
+                      allowed: set[str] | None) -> list[dict[str, Any]]:
     """La cola que se le da a la Mac: lo que nadie más tiene reservado. Con `take` queda reservado para la oficina
     (sin estirar lo que ya tenía: eso lo hacen sus lotes); sin `take` (--check, --dry-run) solo se mira.
     Con `oficina_ml_enabled` en 0 (default) la cola es vacía: la Mac no busca nada en ML."""

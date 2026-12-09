@@ -90,10 +90,10 @@ def test_reservar_soltar_y_vencer_en_postgres(pg):
     assert oficina_ml.claim(pids, "apify-aaaa", timedelta(minutes=30)) == pids
     assert oficina_ml.claim(pids, "oficina", timedelta(hours=3)) == []
     assert oficina_ml.claim(pids[:1], "apify-aaaa", timedelta(minutes=30)) == pids[:1]      # renovar el suyo
-    assert oficina_ml.build_queue(10, claimer="oficina") == []
-    assert [i["product_id"] for i in oficina_ml.build_queue(10, claimer="apify-aaaa")] == pids
+    assert oficina_ml.build_queue(10, claimer="oficina", allowed=None) == []
+    assert [i["product_id"] for i in oficina_ml.build_queue(10, claimer="apify-aaaa", allowed=None)] == pids
     oficina_ml.release("apify-aaaa", pids[:1])
-    assert [i["product_id"] for i in oficina_ml.queue_for_oficina(10)] == pids[:1]
+    assert [i["product_id"] for i in oficina_ml.queue_for_oficina(10, allowed=None)] == pids[:1]
     later = utcnow() + timedelta(hours=1)
     assert oficina_ml.claim(pids[1:], "oficina", timedelta(hours=3), now=later) == pids[1:]
     with Session(pg) as s:
@@ -152,7 +152,7 @@ async def test_una_corrida_entera_en_postgres(pg, monkeypatch):
     monkeypatch.setattr(ams, "_POLL_INTERVAL_S", 0.0)
     runtime.set_value("apify_meli_search_enabled", 1)
     runtime.set_value("apify_meli_search_daily_max", 4)
-    oficina_ml.queue_for_oficina(1)                                  # la Mac se llevó el primero
+    oficina_ml.queue_for_oficina(1, allowed=None)                                  # la Mac se llevó el primero
     fake = FakeApify().install(monkeypatch)
 
     report = await ams.run_search()
@@ -167,4 +167,4 @@ async def test_una_corrida_entera_en_postgres(pg, monkeypatch):
     assert set(fresh) == set(pids[1:5]) and all(len(f.candidates) == 8 for f in fresh.values())
     assert daily_budget.used_today(ams.COUNTER_KEY) == 4
     # Lo que no entró en el cupo quedó libre (para mañana o para la Mac).
-    assert [i["product_id"] for i in oficina_ml.build_queue(10, claimer="apify-x")] == [pids[5]]
+    assert [i["product_id"] for i in oficina_ml.build_queue(10, claimer="apify-x", allowed=None)] == [pids[5]]
