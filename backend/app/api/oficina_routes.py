@@ -30,7 +30,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from app import runtime
-from app.pricing import oficina_ml
+from app.pricing import oficina_ml, secciones
 from app.security import client_ip
 
 log = logging.getLogger(__name__)
@@ -189,7 +189,13 @@ async def _read_body(request: Request, limit: int) -> bytes:
 async def ml_queue(limit: int = Query(50, ge=1, le=oficina_ml.MAX_QUEUE),
                    claim: int = Query(1, ge=0, le=1)) -> dict[str, Any]:
     # La cola de la Mac sale RESERVADA para la oficina: el job de Apify no busca esos productos mientras tanto.
-    items = await asyncio.to_thread(oficina_ml.queue_for_oficina, limit, take=bool(claim))
+    try:
+        allowed = await secciones.allowed_product_ids()
+    except Exception as exc:  # noqa: BLE001  (sin las secciones no se busca nada: todo el catálogo gastaría de más)
+        log.warning("oficina: no se pudieron leer las secciones de Vendure (%s); cola vacía", type(exc).__name__)
+        items: list[dict[str, Any]] = []
+    else:
+        items = await asyncio.to_thread(oficina_ml.queue_for_oficina, limit, take=bool(claim), allowed=allowed)
     return {
         "items": items,
         "max_results": int(runtime.get("pm_ml_web_max_results") or 8),

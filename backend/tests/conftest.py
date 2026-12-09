@@ -27,6 +27,9 @@ os.environ.setdefault("HUGO_ENV", "development")
 # La Mac de la oficina viene apagada por defecto (ML la bloquea). La suite prueba su camino con ella prendida;
 # los tests del interruptor la apagan con runtime.set_value("oficina_ml_enabled", 0).
 os.environ.setdefault("OFICINA_ML_ENABLED", "1")
+# Solo Mascotas y Hogar (pm_only_sections) le pide las colecciones a Vendure: la suite mide todo el catálogo; los tests
+# de las secciones lo prenden con runtime.set_value("pm_only_sections", 1).
+os.environ.setdefault("PM_ONLY_SECTIONS", "0")
 
 
 def _engine_is_a_temp_sqlite(url) -> bool:

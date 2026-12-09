@@ -1143,6 +1143,7 @@ async def list_settings() -> list[dict[str, Any]]:
 _COSTLY_SETTINGS = frozenset({
     "apify_meli_daily_budget",
     "apify_1688_daily_budget",
+    "pm_only_sections",          # en 0 el semáforo y Apify vuelven a todo el catálogo
     "estimate_enabled",
     "estimate_daily_budget",
     # No gastan directo, pero mueven el precio que ve un cliente.

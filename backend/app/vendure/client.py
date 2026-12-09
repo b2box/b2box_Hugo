@@ -627,6 +627,30 @@ class VendureClient:
         value = items[0].get("updatedAt") if items and isinstance(items[0], dict) else None
         return value if isinstance(value, str) and value else None
 
+    async def product_ids_in_collections(self, slugs: list[str]) -> set[str]:
+        """Los ids de producto de las colecciones `slugs` (con sus hijas: `productVariants` de la colección ya las
+        incluye). Un slug que no existe es un error (ValueError), no una colección vacía."""
+        query = self._read_query(
+            "query CollectionProducts($slug: String!, $skip: Int!, $take: Int!) { collection(slug: $slug) { "
+            "productVariants(options: { skip: $skip, take: $take }) { totalItems items { productId } } } }")
+        take = self.BULK_PAGE_SIZE
+        out: set[str] = set()
+        for slug in slugs:
+            skip = 0
+            while True:
+                data = await self._execute_with_retry(
+                    query, {"slug": slug, "skip": skip, "take": take}, what=f"collection({slug}, skip={skip})")
+                collection = data.get("collection")
+                if not isinstance(collection, dict):
+                    raise ValueError(f"la colección {slug!r} no existe en Vendure")
+                block = collection.get("productVariants") or {}
+                items = block.get("items") or []
+                out.update(str(i["productId"]) for i in items if isinstance(i, dict) and i.get("productId"))
+                skip += take
+                if not items or skip >= int(block.get("totalItems") or 0):
+                    break
+        return out
+
     async def fetch_all_products(
         self,
         with_variants: bool = False,

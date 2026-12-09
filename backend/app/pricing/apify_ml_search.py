@@ -54,7 +54,7 @@ from app.db.models import AuditLog
 from app.db.session import engine
 from app.notifier.dispatcher import notify
 from app.ingest.apify_1688 import _json, _number, _request_bounded, _Run
-from app.pricing import daily_budget, ml_lens, oficina_ml
+from app.pricing import daily_budget, ml_lens, oficina_ml, secciones
 from app.pricing.market_ml import (
     MAX_URL_CHARS,
     _clean_https_parts,
@@ -526,15 +526,21 @@ async def _run(report: RunReport, started: float) -> None:
         if refusal:
             report.status, report.fatal, report.reason = "stopped", True, refusal
             return
+        # Solo Mascotas y Hogar (pricing/secciones.py): sin poder leerlas no se busca nada (ni Lens).
+        try:
+            allowed = await secciones.allowed_product_ids()
+        except Exception as exc:  # noqa: BLE001
+            report.status, report.reason = "stopped", f"no se pudieron leer las secciones de Vendure ({type(exc).__name__})"
+            return
         # Google Lens (si está prendido) deja consultas nuevas que la cola ofrece esta misma noche. Nunca frena lo de abajo.
-        lens = await ml_lens.run_step(http, headers)
+        lens = await ml_lens.run_step(http, headers, allowed=allowed)
         report.lens = lens.as_dict()
         report.overcharged.extend(lens.overcharged)
         # Un lote de más que el cupo libre: quien corta es la reserva atómica (otra corrida puede gastar entre medio),
         # y así se sabe si quedó cola sin buscar por falta de cupo.
         queue = await asyncio.to_thread(
             oficina_ml.build_queue, min(left + batch_size, oficina_ml.MAX_QUEUE), claimer=claimer,
-            take_stale_oficina=True, with_lens=ml_lens.is_enabled(), min_gap=min_gap())
+            take_stale_oficina=True, with_lens=ml_lens.is_enabled(), min_gap=min_gap(), allowed=allowed)
         if not queue:
             report.reason = "la cola está vacía"
             return

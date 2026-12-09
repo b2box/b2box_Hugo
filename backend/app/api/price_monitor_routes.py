@@ -140,13 +140,15 @@ async def summary() -> dict[str, Any]:
 async def coverage_summary() -> dict[str, Any]:
     """Cobertura del semáforo sobre el catálogo ACTIVO: cuántos activos, cuántos medidos (medición vigente), cuántos
     verdes / amarillos / rojos / sin dato / no medibles, rojos firmes y los que faltan medir. Solo lectura. Los activos salen
-    del caché del catálogo de Vendure (el mismo de /verify); si no se puede leer, de la última medición."""
-    from app.pricing import coverage
+    del caché del catálogo de Vendure (el mismo de /verify), solo los de las secciones que mide el semáforo
+    (pricing/secciones.py); si no se puede leer, de la última medición."""
+    from app.pricing import coverage, secciones
     from app.vendure import catalog as vendure_catalog
 
     try:
         products = await vendure_catalog.get_catalog()
-        active: set[str] | None = {p.id for p in products if p.enabled}
+        allowed = await secciones.allowed_product_ids()
+        active: set[str] | None = {p.id for p in products if p.enabled and (allowed is None or p.id in allowed)}
     except Exception:  # noqa: BLE001
         active = None
     return await asyncio.to_thread(coverage.summary, active)
