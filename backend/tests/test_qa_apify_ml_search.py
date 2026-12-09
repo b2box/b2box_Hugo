@@ -98,7 +98,7 @@ async def test_reinicio_a_mitad_de_la_noche_respeta_el_cupo_y_las_reservas_de_la
     # Las reservas de la corrida muerta siguen ahí hasta vencer; las de esta se soltaron.
     assert _claims() == {(p, "apify-dead0001") for p in pids[:2]}
     later = utcnow() + ams._CLAIM_LEASE + timedelta(minutes=1)
-    assert {i["product_id"] for i in oficina_ml.build_queue(50, now=later, claimer="apify-new")} >= set(pids[:2])
+    assert {i["product_id"] for i in oficina_ml.build_queue(50, now=later, claimer="apify-new", allowed=None)} >= set(pids[:2])
 
 
 # ─── 3. la Mac y Apify ───────────────────────────────────────────────────────
@@ -107,7 +107,7 @@ async def test_reinicio_a_mitad_de_la_noche_respeta_el_cupo_y_las_reservas_de_la
 async def test_la_reserva_de_la_mac_vence_y_apify_la_toma(env, monkeypatch):
     """Una Mac que pidió la cola y se murió (sin reportar nada) no deja la cola tomada más de 3 h."""
     pids = _many(3)
-    taken = oficina_ml.queue_for_oficina(10, now=utcnow() - oficina_ml.OFICINA_CLAIM_LEASE - timedelta(minutes=1))
+    taken = oficina_ml.queue_for_oficina(10, now=utcnow() - oficina_ml.OFICINA_CLAIM_LEASE - timedelta(minutes=1), allowed=None)
     assert [i["product_id"] for i in taken] == pids
     fake = FakeApify().install(monkeypatch)
 
@@ -121,7 +121,7 @@ async def test_mac_viva_bloquea_a_apify_y_su_aviso_de_bloqueo_la_libera_esa_mism
     # Prueba la re-busqueda antes de 15 dias: sin el tope de gasto por producto.
     runtime.set_value("apify_meli_search_min_days", 0)
     pids = _many(3)
-    assert len(oficina_ml.queue_for_oficina(10)) == 3
+    assert len(oficina_ml.queue_for_oficina(10, allowed=None)) == 3
     fake = FakeApify().install(monkeypatch)
 
     first = await ams.run_search()
@@ -138,7 +138,7 @@ async def test_el_resultado_de_apify_saca_el_producto_de_la_cola_de_la_mac(env, 
     _many(2)
     FakeApify().install(monkeypatch)
     await ams.run_search()
-    assert oficina_ml.queue_for_oficina(10) == []
+    assert oficina_ml.queue_for_oficina(10, allowed=None) == []
 
 
 # ─── 4. de punta a punta: el semáforo no distingue de dónde vino ─────────────
@@ -181,7 +181,7 @@ async def test_de_punta_a_punta_cola_apify_ingest_semaforo(world, monkeypatch, v
         report = await ams.run_search()
         assert report.ok == 1 and fake.starts == 1
     else:
-        (item,) = oficina_ml.queue_for_oficina(10)
+        (item,) = oficina_ml.queue_for_oficina(10, allowed=None)
         wires = [ams.to_wire(i) for i in _actor_items(item["queries"][0], 1)]
         oficina_ml.ingest([{"product_id": "3", "query": item["queries"][0], "status": "ok", "reason": "",
                             "candidates": wires, "fetched_at": (utcnow() - timedelta(minutes=1)).isoformat() + "Z"}])
@@ -197,7 +197,7 @@ async def test_de_punta_a_punta_cola_apify_ingest_semaforo(world, monkeypatch, v
     assert snap.ml_median_cents == 25_000 and snap.ml_listing_count == 1
     assert [m["ml_id"] for m in json.loads(snap.matched_listings)] == ["MLA901"]
     # El producto ya tiene precio: sale de la cola de las dos.
-    assert oficina_ml.build_queue(10) == []
+    assert oficina_ml.build_queue(10, allowed=None) == []
 
 
 def _all_snaps(pid: str) -> list[MarketPriceSnapshot]:
@@ -276,7 +276,7 @@ async def test_dataset_que_no_es_lista_es_error_y_el_producto_queda_en_la_cola(e
     report = await ams.run_search()
 
     assert report.errors == 1 and report.usd_imputado == pytest.approx(0.015)
-    assert [i["product_id"] for i in oficina_ml.build_queue(10)] == pids
+    assert [i["product_id"] for i in oficina_ml.build_queue(10, allowed=None)] == pids
     assert _claims() == set()
 
 
@@ -288,7 +288,7 @@ async def test_dataset_se_pide_acotado_y_uno_enorme_no_rompe(env, monkeypatch):
     items_req = next(r for r in fake.requests if r.url.path.endswith("/items"))
     assert items_req.url.params["limit"] == "20"
     assert report.errors == 1 and report.usd_imputado == pytest.approx(0.015)
-    assert [i["product_id"] for i in oficina_ml.build_queue(10)] == pids
+    assert [i["product_id"] for i in oficina_ml.build_queue(10, allowed=None)] == pids
 
 
 async def test_dataset_de_20_con_basura_adelante_igual_encuentra_las_validas(env, monkeypatch):
@@ -321,7 +321,7 @@ async def test_lanzamiento_colgado_no_imputa_y_el_producto_queda_en_la_cola(env,
     report = await ams.run_search()
 
     assert report.errors == 1 and report.usd_imputado == 0.0
-    assert [i["product_id"] for i in oficina_ml.build_queue(10)] == pids
+    assert [i["product_id"] for i in oficina_ml.build_queue(10, allowed=None)] == pids
     assert _claims() == set()
 
 
@@ -335,7 +335,7 @@ async def test_corrida_failed_imputa_el_peor_caso_y_queda_en_la_cola(env, monkey
     assert report.usd_imputado == pytest.approx(0.015)
     (row,) = _rows()
     assert row.status == "error" and "FAILED" in row.reason
-    assert [i["product_id"] for i in oficina_ml.build_queue(10)] == pids
+    assert [i["product_id"] for i in oficina_ml.build_queue(10, allowed=None)] == pids
 
 
 async def test_corrida_colgada_se_aborta_y_la_reserva_se_suelta(env, monkeypatch):

@@ -732,6 +732,10 @@ class Settings(EnvSettings):
     # tales en el snapshot y la API); 0 = solo los habilitados. En ningún caso
     # el job escribe en Vendure: sigue siendo sombra.
     pm_include_disabled: int = 1
+    # Secciones: 1 = el semáforo y la cola de búsquedas de ML (Apify, Lens, la Mac) solo miran los productos de las
+    # colecciones de Vendure de PM_ONLY_COLLECTIONS (slugs separados por coma; incluye las hijas). 0 = todo el catálogo.
+    pm_only_sections: int = 1
+    pm_only_collections: str = "mascotas,hogar"
     # Chequeo de medidas/cantidad/capacidad: una publicación que coincide en foto
     # y nombre pero difiere acá pasa de IGUAL a SIMILAR (no cuenta para el precio).
     pm_spec_check: int = 1

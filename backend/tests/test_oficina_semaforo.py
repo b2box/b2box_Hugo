@@ -103,7 +103,7 @@ async def test_with_the_ml_api_off_only_apify_and_the_oficina_count(world):
     assert snaps["1"].ml_status == "no_data" and snaps["1"].ml_error == "API de ML apagada"
     assert _runs()[0].status != "skipped"
     # Lo que quedó sin dato es lo que Apify busca la noche siguiente.
-    assert [i["product_id"] for i in oficina_ml.build_queue(10)] == ["1"]
+    assert [i["product_id"] for i in oficina_ml.build_queue(10, allowed=None)] == ["1"]
 
 
 async def test_an_igual_from_the_api_wins_and_the_oficina_is_not_even_looked_at(webw):

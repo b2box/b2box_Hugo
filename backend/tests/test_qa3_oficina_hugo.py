@@ -443,9 +443,9 @@ def test_the_queue_asks_again_exactly_one_day_before_the_ttl_with_a_12_hour_floo
     with Session(engine) as s:
         s.add(MlWebResult(product_id="1", query="q", fetched_at=now - requeue_after, candidates="[]", n_candidates=0, status="empty"))
         s.commit()
-    assert [i["product_id"] for i in oficina_ml.build_queue(10, now=now)] == ["1"]                                    # justo en el borde: sí
-    assert oficina_ml.build_queue(10, now=now - timedelta(seconds=1)) == []                                              # un segundo antes: no
-    assert oficina_ml.build_queue(10, now=now + timedelta(days=ttl_days)) != []                                          # vencido: sí
+    assert [i["product_id"] for i in oficina_ml.build_queue(10, now=now, allowed=None)] == ["1"]                                    # justo en el borde: sí
+    assert oficina_ml.build_queue(10, now=now - timedelta(seconds=1), allowed=None) == []                                              # un segundo antes: no
+    assert oficina_ml.build_queue(10, now=now + timedelta(days=ttl_days), allowed=None) != []                                          # vencido: sí
 
 
 def test_a_product_the_office_priced_stays_in_the_refresh_cycle_but_an_api_priced_one_never_enters(api):
@@ -477,7 +477,7 @@ def test_forty_nights_of_the_real_queue_keep_every_product_fresh_when_capacity_a
         t0, coverage = datetime(2026, 10, 1), []
         for night in range(30):
             tq = t0 + timedelta(days=night, hours=4)
-            items = oficina_ml.build_queue(50, now=tq)
+            items = oficina_ml.build_queue(50, now=tq, allowed=None)
             results = [{"product_id": it["product_id"], "query": it["queries"][0], "status": "ok",
                         "fetched_at": (tq + timedelta(minutes=5, seconds=16 * k)).isoformat() + "Z",
                         "candidates": [{"id": f"MLA{it['product_id']}01", "name": "x"}]} for k, it in enumerate(items)]

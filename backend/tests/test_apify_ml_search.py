@@ -239,7 +239,7 @@ async def test_lo_guardado_lo_lee_el_semaforo_como_lo_de_la_oficina(env, monkeyp
         assert res.status == "ok" and len(res.candidates) == 8
         assert all(c.origin == "oficina" for c in res.candidates)      # mismo camino que la Mac
     # Con resultado fresco, el producto sale de la cola.
-    assert oficina_ml.build_queue(50) == []
+    assert oficina_ml.build_queue(50, allowed=None) == []
 
 
 async def test_corrida_vacia_se_guarda_como_empty(env, monkeypatch):
@@ -438,7 +438,7 @@ async def test_todo_invalido_es_error_y_el_producto_queda_en_la_cola(env, monkey
     assert row.status == "error" and "validación" in (row.reason or "")
     # Se cobraron las 10 filas y el arranque: se imputa eso, no el peor caso ni cero.
     assert report.usd_imputado == pytest.approx(10 * 0.001 + 0.005)
-    assert [i["product_id"] for i in oficina_ml.build_queue(10)] == ["100"]
+    assert [i["product_id"] for i in oficina_ml.build_queue(10, allowed=None)] == ["100"]
 
 
 # ─── Timeouts y fallas ─────────────────────────────────────────────
@@ -459,7 +459,7 @@ async def test_corrida_colgada_se_aborta(env, monkeypatch):
     # Se imputa el peor caso: no se sabe cuánto alcanzó a cobrar.
     assert report.usd_imputado == pytest.approx(0.015)
     # Un error no es resultado: el producto sigue en la cola para la próxima.
-    assert [i["product_id"] for i in oficina_ml.build_queue(10)] == ["100"]
+    assert [i["product_id"] for i in oficina_ml.build_queue(10, allowed=None)] == ["100"]
 
 
 async def test_sin_saldo_frena_la_noche(env, monkeypatch, caplog):
@@ -497,7 +497,7 @@ async def test_la_corrida_queda_en_el_audit_log(env, monkeypatch):
 
 async def test_lo_que_tomo_la_mac_no_lo_busca_apify(env, monkeypatch):
     pids = _snaps()
-    oficina_items = oficina_ml.queue_for_oficina(2)
+    oficina_items = oficina_ml.queue_for_oficina(2, allowed=None)
     taken = {i["product_id"] for i in oficina_items}
     assert len(taken) == 2
     fake = FakeApify().install(monkeypatch)
@@ -516,7 +516,7 @@ def test_lo_que_tiene_apify_no_se_lo_da_a_la_mac(env):
     pids = _snaps(3)
     assert oficina_ml.claim([pids[0]], "apify-abcd1234", timedelta(minutes=30)) == [pids[0]]
 
-    items = oficina_ml.queue_for_oficina(10)
+    items = oficina_ml.queue_for_oficina(10, allowed=None)
 
     assert [i["product_id"] for i in items] == pids[1:]
 
@@ -541,7 +541,7 @@ async def test_reserva_en_paralelo_uno_solo_gana(env):
 
 def test_si_la_mac_reporta_bloqueo_suelta_todo(env):
     pids = _snaps(4)
-    assert len(oficina_ml.queue_for_oficina(10)) == 4
+    assert len(oficina_ml.queue_for_oficina(10, allowed=None)) == 4
     blocked = {"product_id": pids[0], "query": "q", "fetched_at": (utcnow() - timedelta(minutes=1)).isoformat() + "Z",
                "status": "blocked", "reason": "captcha", "candidates": []}
 
@@ -550,12 +550,12 @@ def test_si_la_mac_reporta_bloqueo_suelta_todo(env):
     with Session(engine) as s:
         assert s.exec(select(MlWebClaim)).all() == []
     # Y Apify puede tomarlos esa misma noche.
-    assert len(oficina_ml.build_queue(10, claimer="apify-x")) == 4
+    assert len(oficina_ml.build_queue(10, claimer="apify-x", allowed=None)) == 4
 
 
 def test_lo_que_reporta_la_mac_se_suelta_y_lo_demas_sigue_reservado(env):
     pids = _snaps(3)
-    oficina_ml.queue_for_oficina(10)
+    oficina_ml.queue_for_oficina(10, allowed=None)
     ok = {"product_id": pids[0], "query": "q", "fetched_at": (utcnow() - timedelta(minutes=1)).isoformat() + "Z",
           "status": "empty", "reason": "", "candidates": []}
 
@@ -626,10 +626,10 @@ def _claim_rows() -> dict[str, MlWebClaim]:
 def test_un_get_repetido_de_la_mac_no_estira_su_reserva(env):
     pids = _snaps(2)
     t0 = utcnow().replace(microsecond=0) - timedelta(minutes=30)
-    assert len(oficina_ml.queue_for_oficina(10, now=t0)) == 2
+    assert len(oficina_ml.queue_for_oficina(10, now=t0, allowed=None)) == 2
     first = {p: c.expires_at for p, c in _claim_rows().items()}
 
-    again = oficina_ml.queue_for_oficina(10)                    # la Mac vuelve a pedir (crash y relanzado)
+    again = oficina_ml.queue_for_oficina(10, allowed=None)                    # la Mac vuelve a pedir (crash y relanzado)
 
     assert [i["product_id"] for i in again] == pids              # siguen siendo suyos…
     assert {p: c.expires_at for p, c in _claim_rows().items()} == first   # …pero no se estiraron
@@ -640,7 +640,7 @@ def test_un_get_repetido_de_la_mac_no_estira_su_reserva(env):
 def test_cada_lote_de_la_mac_renueva_sus_reservas_restantes(env):
     pids = _snaps(3)
     t0 = utcnow().replace(microsecond=0) - timedelta(minutes=60)
-    oficina_ml.queue_for_oficina(10, now=t0)
+    oficina_ml.queue_for_oficina(10, now=t0, allowed=None)
     done = {"product_id": pids[0], "query": "q", "fetched_at": (utcnow() - timedelta(minutes=1)).isoformat() + "Z",
             "status": "ok", "reason": "", "candidates": []}
 
@@ -881,9 +881,9 @@ def test_min_gap_saca_de_la_cola_lo_buscado_hace_menos_de_15_dias(env):
     # 101: error hace 3 días; 102: nunca buscado.
     _result(pids[0], NAMES[0].lower(), "empty", 48)
     _result(pids[1], NAMES[1].lower(), "error", 72)
-    sin_tope = [i["product_id"] for i in oficina_ml.build_queue(10)]
+    sin_tope = [i["product_id"] for i in oficina_ml.build_queue(10, allowed=None)]
     assert pids[0] in sin_tope and pids[2] in sin_tope
-    con_tope = [i["product_id"] for i in oficina_ml.build_queue(10, min_gap=timedelta(days=15))]
+    con_tope = [i["product_id"] for i in oficina_ml.build_queue(10, min_gap=timedelta(days=15), allowed=None)]
     assert con_tope == [pids[2]]
     # Pasados los 15 días vuelve a entrar.
     with Session(engine) as s:
@@ -891,7 +891,7 @@ def test_min_gap_saca_de_la_cola_lo_buscado_hace_menos_de_15_dias(env):
             r.fetched_at = r.fetched_at - timedelta(days=15)
             s.add(r)
         s.commit()
-    assert pids[0] in [i["product_id"] for i in oficina_ml.build_queue(10, min_gap=timedelta(days=15))]
+    assert pids[0] in [i["product_id"] for i in oficina_ml.build_queue(10, min_gap=timedelta(days=15), allowed=None)]
 
 
 def test_min_gap_tambien_frena_a_los_rojos(env):
@@ -906,9 +906,9 @@ def test_min_gap_tambien_frena_a_los_rojos(env):
         s.commit()
     _result("200", "termo de la vez pasada", "ok", 50)
     try:
-        assert "200" in [i["product_id"] for i in oficina_ml.build_queue(10, claimer="apify-x")]
+        assert "200" in [i["product_id"] for i in oficina_ml.build_queue(10, claimer="apify-x", allowed=None)]
         assert "200" not in [i["product_id"] for i in oficina_ml.build_queue(10, claimer="apify-x",
-                                                                              min_gap=timedelta(days=15))]
+                                                                              min_gap=timedelta(days=15), allowed=None)]
     finally:
         with Session(engine) as s:
             s.delete(s.get(PriceMonitorRun, run_id))
@@ -928,13 +928,13 @@ def test_min_gap_sale_del_runtime_con_15_por_defecto_y_0_lo_apaga(env):
 def test_mac_apagada_recibe_la_cola_vacia_y_no_reserva_nada(env):
     _snaps(2)
     runtime.set_value("oficina_ml_enabled", 0)
-    assert oficina_ml.queue_for_oficina(10) == []
+    assert oficina_ml.queue_for_oficina(10, allowed=None) == []
     with Session(engine) as s:
         assert s.exec(select(MlWebClaim)).all() == []
     # Apify sigue teniendo su cola.
-    assert len(oficina_ml.build_queue(10, claimer="apify-x")) == 2
+    assert len(oficina_ml.build_queue(10, claimer="apify-x", allowed=None)) == 2
     runtime.set_value("oficina_ml_enabled", 1)
-    assert len(oficina_ml.queue_for_oficina(10)) == 2
+    assert len(oficina_ml.queue_for_oficina(10, allowed=None)) == 2
 
 
 def test_la_mac_viene_apagada_por_defecto():

@@ -1202,6 +1202,17 @@ SETTINGS_SCHEMA: list[SettingMeta] = [
         min=0, max=1, step=1, group="monitor",
     ),
     SettingMeta(
+        key="pm_only_sections",
+        label="Medir solo Mascotas y Hogar (1 / 0)",
+        description=(
+            "1 = el semáforo y las búsquedas de ML (Apify, Google Lens, la Mac) solo toman los productos de las "
+            "colecciones de Vendure de PM_ONLY_COLLECTIONS (con sus hijas). 0 = todo el catálogo (gasta más)."
+        ),
+        type="int", parser=int,
+        default_attr="pm_only_sections",
+        min=0, max=1, step=1, group="monitor",
+    ),
+    SettingMeta(
         key="pm_spec_check",
         label="Chequeo de medidas, cantidad y capacidad (1 / 0)",
         description=(

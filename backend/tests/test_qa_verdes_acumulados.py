@@ -47,8 +47,8 @@ async def test_a_kept_green_is_not_queued_with_lens_or_for_the_office(webw):
         s.add(MlLensResult(product_id="3", ran_at=utcnow() - timedelta(days=50), status="ok",
                            queries='["producto raro lens"]'))
         s.commit()
-    assert oficina_ml.build_queue(10, with_lens=True) == []
-    assert oficina_ml.build_queue(10, claimer=oficina_ml.CLAIM_OFICINA) == []
+    assert oficina_ml.build_queue(10, with_lens=True, allowed=None) == []
+    assert oficina_ml.build_queue(10, claimer=oficina_ml.CLAIM_OFICINA, allowed=None) == []
 
 
 # ─── 3. rescate: fecha original vieja, sin red ni reserva de Apify ───
@@ -129,7 +129,7 @@ async def test_a_kept_green_deleted_from_vendure_is_not_queued(webw):
     await _green_then_old(webw)
     FakeVendure.products = []
     await price_monitor.run_price_monitor()
-    assert oficina_ml.build_queue(10) == []
+    assert oficina_ml.build_queue(10, allowed=None) == []
 
 
 async def test_a_kept_green_with_a_newer_empty_keeps_its_ok_result(webw):
@@ -212,7 +212,7 @@ def test_a_red_of_the_last_finished_run_beats_a_green_of_an_unfinished_one(clean
     _red_then_unfinished_green(unfinished)
     with Session(engine) as s:
         assert oficina_ml.kept_greens(s) == {"r1"}           # el verde de la corrida sin terminar cuenta como acumulado
-    assert [i["product_id"] for i in oficina_ml.build_queue(10)] == ["r1"]
+    assert [i["product_id"] for i in oficina_ml.build_queue(10, allowed=None)] == ["r1"]
 
 
 def test_a_green_older_than_the_window_is_not_kept(clean_world):

@@ -286,7 +286,7 @@ async def test_i1_apagado_no_llama_a_lens_ni_arma_grupo_lens(lens, monkeypatch):
     report = await ams.run_search()
     assert world.lens_starts == []
     assert report.lens["status"] == "disabled" and report.lens_searches == 0
-    assert all("lens" not in i for i in oficina_ml.build_queue(50, with_lens=ml_lens.is_enabled()))
+    assert all("lens" not in i for i in oficina_ml.build_queue(50, with_lens=ml_lens.is_enabled(), allowed=None))
     assert "Lens" not in _lens_audit()["_detail"]
 
 
@@ -346,7 +346,7 @@ def test_i5_lo_ganado_por_lens_se_refresca_con_su_consulta_aunque_lens_este_apag
     _snap("300", "Organizador cocina", status="ok", state="igual", origin="oficina")
     _text("300", "organizador lens modelo 300", ago=timedelta(days=8), origin="lens")
     runtime.set_value("pm_lens_enabled", 0)
-    assert oficina_ml.build_queue(10, with_lens=ml_lens.is_enabled()) == [
+    assert oficina_ml.build_queue(10, with_lens=ml_lens.is_enabled(), allowed=None) == [
         {"product_id": "300", "queries": ["organizador lens modelo 300"]}]
 
 
@@ -377,8 +377,8 @@ def test_l1_elegibles_solo_los_sin_igual_ya_buscados_y_no_lenseados_hace_poco(le
         _text(pid, status="empty" if pid == "2" else "ok")
     _text("10", status="error")                                              # un error no es búsqueda hecha
     # Primero los nunca lenseados (habilitados antes); después los que vuelven, el lenseado hace más tiempo primero.
-    assert [p for p, _, _ in ml_lens.eligible(50)] == ["1", "2", "3", "14", "13"]
-    assert ml_lens.eligible(2)[0] == ("1", PHOTO.format("1"), "Uno uno")
+    assert [p for p, _, _ in ml_lens.eligible(50, allowed=None)] == ["1", "2", "3", "14", "13"]
+    assert ml_lens.eligible(2, allowed=None)[0] == ("1", PHOTO.format("1"), "Uno uno")
 
 
 @pytest.mark.parametrize("level", ["FULL_PERMISSIONS", None])
@@ -466,11 +466,11 @@ async def test_l6_volver_a_lensear_pisa_la_fila(lens, monkeypatch):
     World().install(monkeypatch)
     http = ams._new_client(10)
     headers = {"Authorization": f"Bearer {TOKEN}"}
-    await ml_lens.run_step(http, headers)
+    await ml_lens.run_step(http, headers, allowed=None)
     with Session(engine) as s:
         s.get(MlLensResult, pids[0]).ran_at = utcnow() - timedelta(days=61)
         s.commit()
-    await ml_lens.run_step(http, headers)
+    await ml_lens.run_step(http, headers, allowed=None)
     await http.aclose()
     rows = _lens_rows()
     assert list(rows) == pids and rows[pids[0]].ran_at > utcnow() - timedelta(minutes=5)
@@ -526,7 +526,7 @@ LONG = "Organizador Doble Ajustable 3 Niveles 40x30 Blanco"
 
 
 def _q(**kw) -> list[tuple[str, list[str], bool]]:
-    return [(i["product_id"], i["queries"], i.get("lens", False)) for i in oficina_ml.build_queue(50, **kw)]
+    return [(i["product_id"], i["queries"], i.get("lens", False)) for i in oficina_ml.build_queue(50, **kw, allowed=None)]
 
 
 def test_c2_la_consulta_lens_pendiente_sale_en_el_grupo_lens(lens):
@@ -634,7 +634,7 @@ def test_c8_los_rojos_van_antes_con_su_tope_de_la_mitad_y_despues_lens(lens):
     try:
         assert _q(with_lens=True) == [("72", ["rojo 72"], False), ("71", ["rojo 71"], False), ("70", ["rojo 70"], False),
                                       ("1", [market_query.query_variants(LONG, 3)[0]], False), ("5", ["q cinco"], True)]
-        assert [(i["product_id"], i.get("lens", False)) for i in oficina_ml.build_queue(4, with_lens=True)] == [
+        assert [(i["product_id"], i.get("lens", False)) for i in oficina_ml.build_queue(4, with_lens=True, allowed=None)] == [
             ("72", False), ("71", False), ("1", False), ("5", True)]                     # rojos: a lo sumo la mitad
     finally:
         _clear(PriceMonitorRun)
@@ -644,7 +644,7 @@ def test_c9_la_mac_nunca_recibe_items_lens(lens):
     _snap("1", LONG)
     _text("1", ago=timedelta(days=8))
     _lens_row("1", ["q uno"])
-    items = oficina_ml.queue_for_oficina(50, take=False)
+    items = oficina_ml.queue_for_oficina(50, take=False, allowed=None)
     assert items == [{"product_id": "1", "queries": [market_query.query_variants(LONG, 3)[0]]}]
 
 
@@ -722,9 +722,9 @@ def test_mac_el_refresco_de_un_producto_con_precio_nunca_lleva_la_consulta_lens(
     query = "organizador lens modelo 300" if won == "lens" else corto
     _snap("300", LONG, status="ok", state="igual", origin="oficina")
     _text("300", query, ago=timedelta(days=8), origin="lens" if won == "lens" else "apify")
-    assert oficina_ml.queue_for_oficina(10, take=False) == [
+    assert oficina_ml.queue_for_oficina(10, take=False, allowed=None) == [
         {"product_id": "300", "queries": [v1 if mac_gets == "plan0" else corto]}]
-    assert oficina_ml.build_queue(10, claimer="apify-1234")[0]["queries"] == [query]    # Apify: la que ganó (I-5)
+    assert oficina_ml.build_queue(10, claimer="apify-1234", allowed=None)[0]["queries"] == [query]    # Apify: la que ganó (I-5)
 
 
 def test_m1a_primero_los_nunca_lenseados_y_los_errores_del_mas_viejo_al_mas_nuevo(lens):
@@ -733,8 +733,8 @@ def test_m1a_primero_los_nunca_lenseados_y_los_errores_del_mas_viejo_al_mas_nuev
         _text(pid)
     _lens_row("1", [], ago=timedelta(hours=30), status="error")
     _lens_row("2", [], ago=timedelta(hours=50), status="error")
-    assert [p for p, _, _ in ml_lens.eligible(10)] == ["3", "4", "2", "1"]
-    assert [p for p, _, _ in ml_lens.eligible(3)] == ["3", "4", "2"]
+    assert [p for p, _, _ in ml_lens.eligible(10, allowed=None)] == ["3", "4", "2", "1"]
+    assert [p for p, _, _ in ml_lens.eligible(3, allowed=None)] == ["3", "4", "2"]
 
 
 def test_m1b_tres_errores_seguidos_dejan_la_foto_sin_links_60_dias(lens):
@@ -744,8 +744,8 @@ def test_m1b_tres_errores_seguidos_dejan_la_foto_sin_links_60_dias(lens):
         ml_lens._save([MlLensResult(product_id="1", status="error", ran_at=utcnow() - timedelta(hours=21), usd=0.005)])
         row = _lens_rows()["1"]
         assert row.attempts == n and row.status == ("sin_links" if n == 3 else "error")
-    assert ml_lens.eligible(10) == [], "no se vuelve a pagar a las 20 h"
-    assert [p for p, _, _ in ml_lens.eligible(10, now=utcnow() + timedelta(days=61))] == ["1"]
+    assert ml_lens.eligible(10, allowed=None) == [], "no se vuelve a pagar a las 20 h"
+    assert [p for p, _, _ in ml_lens.eligible(10, now=utcnow() + timedelta(days=61), allowed=None)] == ["1"]
     ml_lens._save([MlLensResult(product_id="1", status="ok", queries="[]")])
     assert (_lens_rows()["1"].attempts, _lens_rows()["1"].status) == (0, "ok"), "un resultado bueno corta la racha"
 

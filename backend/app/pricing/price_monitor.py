@@ -74,6 +74,7 @@ from app.pricing import (
     market_query,
     market_specs,
     oficina_ml,
+    secciones,
     semaforo,
     store_catalog,
     store_match,
@@ -1511,6 +1512,8 @@ async def _run(trigger: str) -> dict[str, Any] | None:
         return {"run_id": run_id, "status": status, "error": msg}
 
     try:
+        # Solo Mascotas y Hogar (pricing/secciones.py): si no se pueden leer las colecciones no se mide nada.
+        allowed = await secciones.allowed_product_ids()
         products = await VendureClient().fetch_all_products_priced()
     except Exception as exc:  # noqa: BLE001
         log.exception("price_monitor: Vendure no respondió")
@@ -1519,7 +1522,7 @@ async def _run(trigger: str) -> dict[str, Any] | None:
         return {"run_id": run_id, "status": status, "error": error}
 
     try:
-        result = await _evaluate_catalog(run_id, trigger, products)
+        result = await _evaluate_catalog(run_id, trigger, products, allowed=allowed)
     except Exception as exc:  # noqa: BLE001
         # Un bug no puede dejar la corrida `running` para siempre: se reintentaría
         # en cada arranque y reventaría igual. (Un reinicio del proceso NO pasa
@@ -1577,17 +1580,21 @@ def _live_review_products() -> set[str]:
         return set(s.exec(select(PriceReviewItem.open_key).where(PriceReviewItem.open_key.is_not(None))).all())  # type: ignore[union-attr]
 
 
-async def _evaluate_catalog(run_id: int, trigger: str, products: list[VendureProduct]) -> dict[str, Any]:
+async def _evaluate_catalog(run_id: int, trigger: str, products: list[VendureProduct], *,
+                            allowed: set[str] | None) -> dict[str, Any]:
     # Un id repetido en el listado de Vendure (paginado que se corre mientras
     # se lee) se evalúa una sola vez (QA bug 5).
     unique: dict[str, VendureProduct] = {}
     include_disabled = bool(int(runtime.get("pm_include_disabled") or 0))
     # Un producto con ficha viva en la bandeja se mide siempre: si lo apagó Hugo, hay que saber si se arregló.
-    live = set() if include_disabled else _live_review_products()
+    # Y aunque esté fuera de las secciones (`allowed`): si no, su ficha se queda congelada en la bandeja.
+    live = _live_review_products() if allowed is not None or not include_disabled else set()
     # Los que una persona descartó no se miden (pricing/descartes.py), salvo que estén publicados: ahí el semáforo sigue
     # cuidándolos (un rojo publicado se tiene que ver).
     discarded = await asyncio.to_thread(descartes.ids)
     for p in products:
+        if allowed is not None and p.id not in allowed and p.id not in live:
+            continue
         if (p.enabled or include_disabled or p.id in live) and (p.enabled or p.id not in discarded):
             unique.setdefault(p.id, p)
     enabled = list(unique.values())

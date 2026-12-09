@@ -414,7 +414,7 @@ def _red(run_id: int, pid: str, ago: timedelta, *, color: str = "rojo", origin: 
 
 
 def _ids(limit: int = 50, **kw) -> list[str]:
-    return [i["product_id"] for i in oficina_ml.build_queue(limit, **kw)]
+    return [i["product_id"] for i in oficina_ml.build_queue(limit, **kw, allowed=None)]
 
 
 def test_a_red_with_data_older_than_max_age_minus_a_day_goes_first(reds):
@@ -460,7 +460,7 @@ def test_a_red_is_searched_again_with_the_query_of_its_current_result(reds):
     _snap("1", "ok", origin="oficina", run_id=reds, color="rojo", name=LONG_NAME)
     _result("1", timedelta(days=4), query="la de antes")
     _result("1", timedelta(hours=50), query="la que dio el rojo")
-    assert oficina_ml.build_queue(10) == [{"product_id": "1", "queries": ["la que dio el rojo"]}]
+    assert oficina_ml.build_queue(10, allowed=None) == [{"product_id": "1", "queries": ["la que dio el rojo"]}]
 
 
 def test_the_color_is_the_one_of_the_last_finished_run(reds):
@@ -550,7 +550,7 @@ def test_the_mac_never_gets_the_reds(reds):
     _snap("2")
     assert _ids(claimer="apify-x") == ["1", "2"]
     assert _ids(claimer=oficina_ml.CLAIM_OFICINA) == ["2"]
-    assert [i["product_id"] for i in oficina_ml.queue_for_oficina(10, take=False)] == ["2"]
+    assert [i["product_id"] for i in oficina_ml.queue_for_oficina(10, take=False, allowed=None)] == ["2"]
 
 
 def test_a_red_whose_current_result_is_empty_is_not_searched_by_this_group(reds):
@@ -578,7 +578,7 @@ def test_sin_dato_or_a_red_from_the_server_web_do_not_go_first(reds):
     v1, v2, _ = market_query.query_variants(LONG_NAME, 3)
     _result("2", timedelta(hours=50), status="empty", query=v1)
     # El 2 sigue su camino de variantes (la segunda), no la consulta vigente como si fuera rojo.
-    assert oficina_ml.build_queue(10) == [{"product_id": "2", "queries": [v2]}]
+    assert oficina_ml.build_queue(10, allowed=None) == [{"product_id": "2", "queries": [v2]}]
 
 
 def test_a_red_without_a_usable_result_is_not_searched_by_this_group(reds):
@@ -602,10 +602,10 @@ def test_the_reds_cost_the_same_queries_with_one_or_many(reds):
         def on_execute(conn, cursor, statement, *a):
             seen.append(statement)
 
-        oficina_ml.build_queue(500)                                   # calienta el cache de settings
+        oficina_ml.build_queue(500, allowed=None)                                   # calienta el cache de settings
         event.listen(engine, "before_cursor_execute", on_execute)
         try:
-            oficina_ml.build_queue(500)
+            oficina_ml.build_queue(500, allowed=None)
         finally:
             event.remove(engine, "before_cursor_execute", on_execute)
         return len(seen)

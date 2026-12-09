@@ -533,7 +533,7 @@ def _prune(s: Session, product_ids: set[str], now: datetime) -> None:
 
 def build_queue(limit: int, *, now: datetime | None = None, claimer: str | None = None,
                 take_stale_oficina: bool = False, with_lens: bool = False,
-                min_gap: timedelta | None = None) -> list[dict[str, Any]]:
+                min_gap: timedelta | None = None, allowed: set[str] | None) -> list[dict[str, Any]]:
     """Qué buscar esta noche, en este orden:
 
       1. los ROJOS de la última corrida terminada (de hace 2 días o menos) cuyo precio salió de la oficina y cuyo
@@ -558,7 +558,9 @@ def build_queue(limit: int, *, now: datetime | None = None, claimer: str | None 
     pasadas NEXT_VARIANT_AFTER desde su último resultado y sin variante de texto pendiente; el item lleva `"lens": True`.
     Lens solo desplaza el refresco de los sin dato, que repetiría la primera variante y daría lo mismo.
 
-    Los descartados del semáforo (pricing/descartes.py) que están apagados no salen nunca.
+    Los descartados del semáforo (pricing/descartes.py) que están apagados no salen nunca. Con `allowed` (los de las
+    secciones, pricing/secciones.py) solo salen esos, aunque los demás tengan snapshot vigente; es obligatorio para que
+    ningún llamador se olvide del filtro (None = sin filtro, a propósito).
 
     Un producto sale UNA vez: si salió como rojo (1) no se repite en los otros grupos. Los verdes acumulados
     (`kept_greens`) no salen en ningún grupo: su resultado no vence y las búsquedas quedan para los que no tienen dato.
@@ -628,6 +630,8 @@ def build_queue(limit: int, *, now: datetime | None = None, claimer: str | None 
     expiring_rest: list[tuple[Any, ...]] = []
     for pid, ml_status, origin, name, enabled, captured in snaps:
         if not name or captured < still_measured or pid in taken_by_others:
+            continue
+        if allowed is not None and pid not in allowed:
             continue
         if pid in discarded and enabled is False:      # descartado y apagado; publicado se sigue buscando
             continue
@@ -843,14 +847,15 @@ def release(claimer: str, product_ids: list[str] | None = None) -> int:
         return 0
 
 
-def queue_for_oficina(limit: int, *, now: datetime | None = None, take: bool = True) -> list[dict[str, Any]]:
+def queue_for_oficina(limit: int, *, now: datetime | None = None, take: bool = True,
+                      allowed: set[str] | None) -> list[dict[str, Any]]:
     """La cola que se le da a la Mac: lo que nadie más tiene reservado. Con `take` queda reservado para la oficina
     (sin estirar lo que ya tenía: eso lo hacen sus lotes); sin `take` (--check, --dry-run) solo se mira.
     Con `oficina_ml_enabled` en 0 (default) la cola es vacía: la Mac no busca nada en ML."""
     if not int(runtime.get("oficina_ml_enabled")):
         return []
     now = now or utcnow()
-    items = build_queue(limit, now=now, claimer=CLAIM_OFICINA)
+    items = build_queue(limit, now=now, claimer=CLAIM_OFICINA, allowed=allowed)
     if not take:
         return items
     got = set(claim([i["product_id"] for i in items], CLAIM_OFICINA, OFICINA_CLAIM_LEASE, now=now, renew=False))

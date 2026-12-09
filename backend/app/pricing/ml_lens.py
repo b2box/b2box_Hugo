@@ -10,7 +10,7 @@ IDÉNTICO. Este paso corre dentro del job de Apify (pricing/apify_ml_search.py),
      sin `google.com/goto`). Ni a Google ni a ML se le pide nada desde Hugo;
   4. del link de ML saca la consulta (el slug del título) y la guarda en `ml_lens_result`.
 
-La cola (`oficina_ml.build_queue(with_lens=True)`) ofrece esa consulta como una búsqueda más de Apify y el juez de
+La cola (`oficina_ml.build_queue(with_lens=True, allowed=...)`) ofrece esa consulta como una búsqueda más de Apify y el juez de
 siempre decide. Si ganó el IDÉNTICO, el snapshot queda con ml_variant="lens" y así se mide si Lens sirve.
 
 Seguridad: lo que vuelve del actor es de un tercero. Solo se acepta un link https (sin userinfo ni puerto) a un dominio
@@ -183,7 +183,8 @@ def _due(ran_at: datetime, status: str, now: datetime) -> bool:
     return ran_at <= now - REFRESH_AFTER or (status == ST_ERROR and ran_at <= now - ERROR_RETRY_AFTER)
 
 
-def eligible(limit: int, *, now: datetime | None = None) -> list[tuple[str, str, str]]:
+def eligible(limit: int, *, now: datetime | None = None,
+             allowed: set[str] | None) -> list[tuple[str, str, str]]:
     """(product_id, foto, nombre) de hasta `limit` productos para lensear: último snapshot vigente sin IDÉNTICO
     (`no_data` con diferente / similar / ninguno), medible, con foto pública, ya buscado por texto, y sin
     lensear (o lenseado hace 60 días; con error, 20 h). Primero los nunca lenseados (habilitados primero); después los
@@ -210,7 +211,8 @@ def eligible(limit: int, *, now: datetime | None = None) -> list[tuple[str, str,
     out: list[tuple[Any, ...]] = []
     for pid, ml_status, state, unmeasurable, image, name, enabled, captured in snaps:
         if (ml_status != "no_data" or state not in _NO_IGUAL or unmeasurable is not None
-                or captured < still_measured or pid not in searched or (pid in discarded and enabled is False)):
+                or captured < still_measured or pid not in searched or (pid in discarded and enabled is False)
+                or (allowed is not None and pid not in allowed)):     # fuera de las secciones (pricing/secciones.py)
             continue
         if pid in lensed and not _due(*lensed[pid], now):
             continue
@@ -276,7 +278,7 @@ def _start_url(n: int) -> str:
             f"&memory={_ACTOR_MEMORY_MB}&build={_BUILD}&maxTotalChargeUsd={_max_charge(n)}")
 
 
-async def run_step(http: httpx.AsyncClient, headers: dict) -> LensReport:
+async def run_step(http: httpx.AsyncClient, headers: dict, *, allowed: set[str] | None) -> LensReport:
     """El paso Lens de la noche. Nunca lanza y nunca tarda más que _STEP_DEADLINE_S (+ los abort)."""
     report = LensReport()
     if not is_enabled():
@@ -284,7 +286,7 @@ async def run_step(http: httpx.AsyncClient, headers: dict) -> LensReport:
         return report
     report.status = "ok"
     try:
-        await _run(http, headers, report)
+        await _run(http, headers, report, allowed)
     except Exception as exc:  # noqa: BLE001
         report.status, report.reason = "error", f"error inesperado {type(exc).__name__}"
         log.warning("Google Lens: el paso se cortó por %s", type(exc).__name__)
@@ -294,13 +296,13 @@ async def run_step(http: httpx.AsyncClient, headers: dict) -> LensReport:
     return report
 
 
-async def _run(http: httpx.AsyncClient, headers: dict, report: LensReport) -> None:
+async def _run(http: httpx.AsyncClient, headers: dict, report: LensReport, allowed: set[str] | None) -> None:
     budget = daily_max()
     left = budget - await asyncio.to_thread(daily_budget.used_today, COUNTER_KEY)
     if left <= 0:
         report.status, report.reason = "over_budget", f"cupo diario agotado ({budget})"
         return
-    picked = await asyncio.to_thread(eligible, left)
+    picked = await asyncio.to_thread(eligible, left, allowed=allowed)
     if not picked:
         report.reason = "no hay productos para lensear"
         return

@@ -404,6 +404,8 @@ class VendureClient:
     # Login / GetOrderDetails del admin esperaban turno. 2 mantiene el full
     # refresh razonable sin ahogar al resto del admin.
     FETCH_CONCURRENCY = 2
+    # Tope del paginado de una colección (200 × 100 variantes): más que eso es un paginado que no termina.
+    MAX_COLLECTION_PAGES = 200
 
     def _product_fields(self, with_variants: bool, pricing: bool = False) -> str:
         """Campos de un producto en los listados. Con variantes trae id/name/sku
@@ -626,6 +628,35 @@ class VendureClient:
         items = (data.get("productVariants") or {}).get("items") or []
         value = items[0].get("updatedAt") if items and isinstance(items[0], dict) else None
         return value if isinstance(value, str) and value else None
+
+    async def product_ids_in_collections(self, slugs: list[str]) -> set[str]:
+        """Los ids de producto de las colecciones `slugs` (con sus hijas: `productVariants` de la colección ya las
+        incluye). Un slug que no existe es un error (ValueError), no una colección vacía; más de
+        MAX_COLLECTION_PAGES páginas por colección, también (RuntimeError: un paginado que no termina)."""
+        query = self._read_query(
+            "query CollectionProducts($slug: String!, $skip: Int!, $take: Int!) { collection(slug: $slug) { "
+            "productVariants(options: { skip: $skip, take: $take }) { totalItems items { productId } } } }")
+        take = self.BULK_PAGE_SIZE
+        out: set[str] = set()
+        for slug in slugs:
+            skip = 0
+            for _ in range(self.MAX_COLLECTION_PAGES):
+                data = await self._execute_with_retry(
+                    query, {"slug": slug, "skip": skip, "take": take}, what=f"collection({slug}, skip={skip})")
+                collection = data.get("collection")
+                if not isinstance(collection, dict):
+                    raise ValueError(f"la colección {slug!r} no existe en Vendure")
+                block = collection.get("productVariants") or {}
+                items = block.get("items") or []
+                out.update(str(i["productId"]) for i in items if isinstance(i, dict) and i.get("productId"))
+                skip += len(items)
+                total = block.get("totalItems")
+                # Sin totalItems se sigue hasta la página vacía.
+                if not items or (isinstance(total, int) and skip >= total):
+                    break
+            else:
+                raise RuntimeError(f"la colección {slug!r} pasa de {self.MAX_COLLECTION_PAGES} páginas")
+        return out
 
     async def fetch_all_products(
         self,
